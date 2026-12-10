@@ -1,0 +1,320 @@
+{
+  "policySetRevision": "projects/demo/locations/global/policySets/sample-advanced/revisions/1",
+  "policies": [
+    {
+      "@type": "type.googleapis.com/google.telemetry.policy.v1.LogFilterPolicy",
+      "id": "01-drop-debug",
+      "action": "ACTION_DROP",
+      "matchers": [
+        {
+          "target": {
+            "recordField": "LOG_RECORD_FIELD_SEVERITY_TEXT"
+          },
+          "predicate": {
+            "equality": {
+              "stringValue": "DEBUG"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "@type": "type.googleapis.com/google.telemetry.policy.v1.LogFilterPolicy",
+      "id": "02-keep-checkout",
+      "action": "ACTION_KEEP",
+      "matchers": [
+        {
+          "target": {
+            "resourceAttributePath": {
+              "segments": ["service.name"]
+            }
+          },
+          "predicate": {
+            "equality": {
+              "stringValue": "checkout"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "@type": "type.googleapis.com/google.telemetry.policy.v1.LogTransformPolicy",
+      "id": "04-override-frontend",
+      "matchers": [
+        {
+          "target": {
+            "resourceAttributePath": {
+              "segments": ["service.name"]
+            }
+          },
+          "predicate": {
+            "equality": {
+              "stringValue": "frontend"
+            }
+          }
+        }
+      ],
+      "renamings": [
+        {
+          "source": {
+            "logAttributePath": {
+              "segments": ["new_key"]
+            }
+          },
+          "target": {
+            "logAttributePath": {
+              "segments": ["env"]
+            }
+          },
+          "upsertEnabled": false
+        },
+        {
+          "source": {
+            "logAttributePath": {
+              "segments": ["new_key"]
+            }
+          },
+          "target": {
+            "logAttributePath": {
+              "segments": ["new_key"]
+            }
+          }
+        }
+      ],
+      "additions": [
+        {
+          "target": {
+            "logAttributePath": {
+              "segments": ["env"]
+            }
+          },
+          "value": {
+            "stringValue": "prod"
+          },
+          "upsertEnabled": true
+        },
+        {
+          "target": {
+            "bodyFieldPath": {
+              "segments": ["meta", "source"]
+            }
+          },
+          "value": {
+            "stringValue": "web"
+          },
+          "upsertEnabled": true
+        }
+      ],
+      "redactions": [
+        {
+          "target": {
+            "logAttributePath": {
+              "segments": ["user.email"]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "@type": "type.googleapis.com/google.telemetry.policy.v1.LogTransformPolicy",
+      "id": "03-normalize-frontend",
+      "matchers": [
+        {
+          "target": {
+            "resourceAttributePath": {
+              "segments": ["service.name"]
+            }
+          },
+          "predicate": {
+            "equality": {
+              "stringValue": "frontend"
+            }
+          }
+        }
+      ],
+      "renamings": [
+        {
+          "source": {
+            "logAttributePath": {
+              "segments": ["old_key"]
+            }
+          },
+          "target": {
+            "logAttributePath": {
+              "segments": ["new_key"]
+            }
+          }
+        },
+        {
+          "source": {
+            "logAttributePath": {
+              "segments": ["missing_key"]
+            }
+          },
+          "target": {
+            "logAttributePath": {
+              "segments": ["other_key"]
+            }
+          }
+        }
+      ],
+      "additions": [
+        {
+          "target": {
+            "logAttributePath": {
+              "segments": ["env"]
+            }
+          },
+          "value": {
+            "stringValue": "prod"
+          },
+          "upsertEnabled": false
+        },
+        {
+          "target": {
+            "logAttributePath": {
+              "segments": ["region"]
+            }
+          },
+          "value": {
+            "stringValue": "us-central1"
+          },
+          "upsertEnabled": false
+        }
+      ],
+      "removals": [
+        {
+          "target": {
+            "logAttributePath": {
+              "segments": ["debug_hint"]
+            }
+          }
+        },
+        {
+          "target": {
+            "logAttributePath": {
+              "segments": ["nonexistent"]
+            }
+          }
+        }
+      ],
+      "redactions": [
+        {
+          "target": {
+            "logAttributePath": {
+              "segments": ["user.email"]
+            }
+          }
+        },
+        {
+          "target": {
+            "recordField": "LOG_RECORD_FIELD_BODY"
+          },
+          "regex": "secret-\\d+"
+        }
+      ]
+    },
+    {
+      "@type": "type.googleapis.com/google.telemetry.policy.v1.LogTransformPolicy",
+      "id": "05-downgrade-retryable-payments",
+      "matchers": [
+        {
+          "target": {
+            "resourceAttributePath": {
+              "segments": ["service.name"]
+            }
+          },
+          "predicate": {
+            "equality": {
+              "stringValue": "payments"
+            }
+          }
+        },
+        {
+          "target": {
+            "logAttributePath": {
+              "segments": ["retryable"]
+            }
+          },
+          "predicate": {
+            "equality": {
+              "boolValue": true
+            }
+          }
+        }
+      ],
+      "additions": [
+        {
+          "target": {
+            "recordField": "LOG_RECORD_FIELD_SEVERITY_TEXT"
+          },
+          "value": {
+            "stringValue": "DEBUG"
+          },
+          "upsertEnabled": true
+        }
+      ],
+      "redactions": [
+        {
+          "target": {
+            "logAttributePath": {
+              "segments": ["http.response.status_code"]
+            }
+          },
+          "regex": "\\d+"
+        },
+        {
+          "target": {
+            "recordField": "LOG_RECORD_FIELD_BODY"
+          },
+          "regex": "payment gateway",
+          "replacement": "[UPSTREAM]"
+        }
+      ]
+    },
+    {
+      "@type": "type.googleapis.com/google.telemetry.policy.v1.LogTransformPolicy",
+      "id": "06-conflict-dup",
+      "additions": [
+        {
+          "target": {
+            "logAttributePath": {
+              "segments": ["conflict"]
+            }
+          },
+          "value": {
+            "stringValue": "alpha"
+          }
+        }
+      ]
+    },
+    {
+      "@type": "type.googleapis.com/google.telemetry.policy.v1.LogTransformPolicy",
+      "id": "06-conflict-dup",
+      "additions": [
+        {
+          "target": {
+            "logAttributePath": {
+              "segments": ["conflict"]
+            }
+          },
+          "value": {
+            "stringValue": "beta"
+          }
+        }
+      ]
+    },
+    {
+      "@type": "type.googleapis.com/google.telemetry.policy.v1.LogTransformPolicy",
+      "id": "07-invalid-empty-regex",
+      "redactions": [
+        {
+          "target": {
+            "recordField": "LOG_RECORD_FIELD_BODY"
+          },
+          "regex": ""
+        }
+      ]
+    }
+  ]
+}
