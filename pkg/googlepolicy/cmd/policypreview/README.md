@@ -43,6 +43,61 @@ Read `LogsData` from stdin:
 cat sample-logs.json | go run ./cmd/policypreview --logs - --policies sample-policies.json
 ```
 
+## Running with Sample Data
+
+Ready-to-run inputs and example outputs live in [`../sample_data`](../sample_data):
+
+- [`sample-logs.json`](../sample_data/sample-logs.json) — 12 OTLP log records across 4 services (`background-worker`, `checkout`, `frontend`, `payments`).
+- [`sample-policies.json`](../sample_data/sample-policies.json) — 3 core policies covering `ACTION_DROP` with container pruning, `ACTION_KEEP` override, and a 4-stage `LogTransformPolicy` with applied and skipped steps.
+- [`sample-policies-advanced.json`](../sample_data/sample-policies-advanced.json) — self-contained superset adding multi-policy `policy_id` ordering, a Filter Pass 2 drop, additional conflict/type-mismatch reasons, and fail-open `policy_errors`.
+- [`out-logs.json`](../sample_data/out-logs.json) and [`out-audit.json`](../sample_data/out-audit.json) — generated outputs from running `sample-policies.json` against `sample-logs.json`.
+- [`generate_sample_logs.py`](../sample_data/generate_sample_logs.py) — helper script to regenerate the sample logs with `telemetrygen`.
+
+Run from `pkg/googlepolicy` to generate `out-logs.json` and `out-audit.json` with the core policies:
+
+```bash
+go run ./cmd/policypreview \
+  --logs ./cmd/sample_data/sample-logs.json \
+  --policies ./cmd/sample_data/sample-policies.json \
+  --out-logs ./cmd/sample_data/out-logs.json \
+  --out-audit ./cmd/sample_data/out-audit.json
+```
+
+To run the advanced/edge-case policy set without overwriting the core outputs:
+
+```bash
+go run ./cmd/policypreview \
+  --logs ./cmd/sample_data/sample-logs.json \
+  --policies ./cmd/sample_data/sample-policies-advanced.json \
+  --out-logs ./cmd/sample_data/out-logs-advanced.json \
+  --out-audit ./cmd/sample_data/out-audit-advanced.json
+```
+
+To regenerate the sample logs (requires `telemetrygen`):
+
+```bash
+./cmd/sample_data/generate_sample_logs.py --format json --output ./cmd/sample_data/sample-logs.json
+# Or as binary Protobuf:
+./cmd/sample_data/generate_sample_logs.py --format protobuf --output ./cmd/sample_data/sample-logs.pb
+```
+
+### Installing `telemetrygen`
+
+If `telemetrygen` is not already installed, install it with Go (from any directory—`@latest` does not modify the repository's `go.mod`):
+
+```bash
+go install github.com/open-telemetry/opentelemetry-collector-contrib/cmd/telemetrygen@latest
+```
+
+Verify it is on your `PATH` (`generate_sample_logs.py` also checks `GOBIN` and `$(go env GOPATH)/bin` automatically):
+
+```bash
+command -v telemetrygen || export PATH="$PATH:$(go env GOPATH)/bin"
+telemetrygen logs --help
+```
+
+If you needed the `export` line, add it to your shell profile (e.g. `~/.bashrc` or `~/.zshrc`) so it persists across sessions.
+
 ## HTTP Mode
 
 Start the server:
