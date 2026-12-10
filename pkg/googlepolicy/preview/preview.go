@@ -21,17 +21,28 @@ import (
 	"bytes"
 	"cmp"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
+	"strings"
 
 	_ "github.com/GoogleCloudPlatform/opentelemetry-operations-collector/gen/go/policy/v1"
 	xdsv1 "github.com/GoogleCloudPlatform/opentelemetry-operations-collector/gen/go/xds/v1"
 	"github.com/GoogleCloudPlatform/opentelemetry-operations-collector/pkg/googlepolicy"
+	_ "github.com/GoogleCloudPlatform/opentelemetry-operations-collector/pkg/googlepolicy/filelogsource"
+	_ "github.com/GoogleCloudPlatform/opentelemetry-operations-collector/pkg/googlepolicy/hostmetricssource"
+	_ "github.com/GoogleCloudPlatform/opentelemetry-operations-collector/pkg/googlepolicy/iissource"
+	_ "github.com/GoogleCloudPlatform/opentelemetry-operations-collector/pkg/googlepolicy/journaldsource"
 	_ "github.com/GoogleCloudPlatform/opentelemetry-operations-collector/pkg/googlepolicy/logfilter"
 	_ "github.com/GoogleCloudPlatform/opentelemetry-operations-collector/pkg/googlepolicy/logtransform"
+	_ "github.com/GoogleCloudPlatform/opentelemetry-operations-collector/pkg/googlepolicy/metricfilter"
+	_ "github.com/GoogleCloudPlatform/opentelemetry-operations-collector/pkg/googlepolicy/tracefilter"
+	_ "github.com/GoogleCloudPlatform/opentelemetry-operations-collector/pkg/googlepolicy/tracesampling"
+	_ "github.com/GoogleCloudPlatform/opentelemetry-operations-collector/pkg/googlepolicy/windowseventlogsource"
 	"go.opentelemetry.io/collector/pdata/plog"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoregistry"
 	"google.golang.org/protobuf/types/known/anypb"
 )
 
@@ -54,12 +65,14 @@ type AuditTrail struct {
 	PolicyErrors []PolicyError      `json:"policy_errors,omitempty"`
 }
 
-// PolicyError records a fail-open compilation or validation error for a policy
-// in the PolicySet.
+// PolicyError records a fail-open compilation, validation, or unsupported-type
+// error for a policy in the PolicySet.
 type PolicyError struct {
-	PolicyID string `json:"policy_id"`
-	Class    string `json:"class,omitempty"`
-	Error    string `json:"error"`
+	PolicyID   string `json:"policy_id"`
+	PolicyType string `json:"policy_type,omitempty"`
+	Class      string `json:"class,omitempty"`
+	ErrorType  string `json:"error_type,omitempty"`
+	Error      string `json:"error"`
 }
 
 // ResourcePreview is Level 0 of the audit trail (one entry per input ResourceLogs).
@@ -159,14 +172,17 @@ func PreviewLogsData(ld plog.Logs, ps *googlepolicy.PolicySet) (plog.Logs, *Audi
 	)
 	if ps != nil {
 		for _, fp := range ps.FailedPolicies {
-			errStr := ""
+			var errStr, errType string
 			if fp.Err != nil {
 				errStr = fp.Err.Error()
+				errType = googlepolicy.ClassifyPolicyError(fp.Err)
 			}
 			audit.PolicyErrors = append(audit.PolicyErrors, PolicyError{
-				PolicyID: fp.ID,
-				Class:    string(fp.Class),
-				Error:    errStr,
+				PolicyID:   fp.ID,
+				PolicyType: fp.Type,
+				Class:      string(fp.Class),
+				ErrorType:  errType,
+				Error:      errStr,
 			})
 		}
 		for _, tp := range ps.TransformationPolicies() {
@@ -179,9 +195,11 @@ func PreviewLogsData(ld plog.Logs, ps *googlepolicy.PolicySet) (plog.Logs, *Audi
 			case googlepolicy.LogTransformPolicyEvaluator:
 				if err := p.Validate(); err != nil {
 					audit.PolicyErrors = append(audit.PolicyErrors, PolicyError{
-						PolicyID: p.PolicyName(),
-						Class:    string(p.PolicyClass()),
-						Error:    err.Error(),
+						PolicyID:   p.PolicyName(),
+						PolicyType: p.PolicyType(),
+						Class:      string(p.PolicyClass()),
+						ErrorType:  googlepolicy.ClassifyPolicyError(fmt.Errorf("%w: %w", googlepolicy.ErrPolicyFailedValidation, err)),
+						Error:      err.Error(),
 					})
 					continue
 				}
@@ -434,16 +452,23 @@ func unmarshalPolicySet(data []byte, format Format) (*googlepolicy.PolicySet, er
 		}
 	}
 
-	var tc xdsv1.TelemetryCollector
+	var (
+		tc     *xdsv1.TelemetryCollector
+		failed []googlepolicy.FailedPolicy
+		err    error
+	)
 	switch format {
 	case FormatJSON:
-		if err := protojson.Unmarshal(data, &tc); err != nil {
-			return nil, fmt.Errorf("unmarshal TelemetryCollector json: %w", err)
+		tc, failed, err = unmarshalTelemetryCollectorJSON(data)
+		if err != nil {
+			return nil, err
 		}
 	case FormatProtobuf:
-		if err := proto.Unmarshal(data, &tc); err != nil {
+		var parsed xdsv1.TelemetryCollector
+		if err := proto.Unmarshal(data, &parsed); err != nil {
 			return nil, fmt.Errorf("unmarshal TelemetryCollector protobuf: %w", err)
 		}
+		tc = &parsed
 	default:
 		return nil, fmt.Errorf("unsupported policy set format: %d", format)
 	}
@@ -455,13 +480,113 @@ func unmarshalPolicySet(data []byte, format Format) (*googlepolicy.PolicySet, er
 		}
 		m, err := anypb.UnmarshalNew(anyMsg, proto.UnmarshalOptions{})
 		if err != nil {
+			if errors.Is(err, protoregistry.NotFound) {
+				typeURL := anyMsg.GetTypeUrl()
+				failed = append(failed, googlepolicy.FailedPolicy{
+					ID:   fmt.Sprintf("index_%d", i),
+					Type: typeNameFromURL(typeURL),
+					Err:  fmt.Errorf("policy at index %d: %w: unknown proto type %q", i, googlepolicy.ErrPolicyTypeNotFound, typeURL),
+				})
+				continue
+			}
 			return nil, fmt.Errorf("unpack policies[%d] (%s): %w", i, anyMsg.GetTypeUrl(), err)
 		}
 		msgs = append(msgs, m)
 	}
 	ps, err := googlepolicy.MakePolicySetFromProtos("", tc.GetPolicySetRevision(), msgs)
 	if ps != nil {
+		ps.FailedPolicies = append(ps.FailedPolicies, failed...)
 		return ps, nil
 	}
 	return nil, err
+}
+
+func unmarshalTelemetryCollectorJSON(data []byte) (*xdsv1.TelemetryCollector, []googlepolicy.FailedPolicy, error) {
+	var tc xdsv1.TelemetryCollector
+	origErr := protojson.Unmarshal(data, &tc)
+	if origErr == nil {
+		return &tc, nil, nil
+	}
+
+	// protojson.Unmarshal aborts on the first google.protobuf.Any with an
+	// unknown @type. Decode the envelope and each entry of "policies"
+	// separately so unknown @type entries fail open into FailedPolicies while
+	// malformed JSON or schema errors on known types still fail.
+	var envelope map[string]json.RawMessage
+	if err := json.Unmarshal(data, &envelope); err != nil {
+		return nil, nil, fmt.Errorf("unmarshal TelemetryCollector json: %w", origErr)
+	}
+	rawPolicies, hasPolicies := envelope["policies"]
+	if !hasPolicies {
+		return nil, nil, fmt.Errorf("unmarshal TelemetryCollector json: %w", origErr)
+	}
+	delete(envelope, "policies")
+	restBytes, err := json.Marshal(envelope)
+	if err != nil {
+		return nil, nil, fmt.Errorf("unmarshal TelemetryCollector json: %w", origErr)
+	}
+	tc = xdsv1.TelemetryCollector{}
+	if err := protojson.Unmarshal(restBytes, &tc); err != nil {
+		return nil, nil, fmt.Errorf("unmarshal TelemetryCollector json: %w", origErr)
+	}
+
+	var items []json.RawMessage
+	if err := json.Unmarshal(rawPolicies, &items); err != nil {
+		return nil, nil, fmt.Errorf("unmarshal TelemetryCollector json: %w", origErr)
+	}
+
+	var failed []googlepolicy.FailedPolicy
+	for i, item := range items {
+		trimmed := bytes.TrimSpace(item)
+		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+			return nil, nil, fmt.Errorf("unmarshal TelemetryCollector json: %w", origErr)
+		}
+		var anyMsg anypb.Any
+		if err := protojson.Unmarshal(trimmed, &anyMsg); err == nil {
+			tc.Policies = append(tc.Policies, &anyMsg)
+			continue
+		}
+		fp, ok := unknownAnyJSONFailure(i, trimmed)
+		if !ok {
+			return nil, nil, fmt.Errorf("unmarshal TelemetryCollector json: %w", origErr)
+		}
+		failed = append(failed, fp)
+	}
+	if len(failed) == 0 {
+		return nil, nil, fmt.Errorf("unmarshal TelemetryCollector json: %w", origErr)
+	}
+	return &tc, failed, nil
+}
+
+func unknownAnyJSONFailure(index int, raw []byte) (googlepolicy.FailedPolicy, bool) {
+	var peek map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &peek); err != nil {
+		return googlepolicy.FailedPolicy{}, false
+	}
+	var typeURL string
+	if rawType, ok := peek["@type"]; !ok || json.Unmarshal(rawType, &typeURL) != nil || typeURL == "" {
+		return googlepolicy.FailedPolicy{}, false
+	}
+	if _, err := protoregistry.GlobalTypes.FindMessageByURL(typeURL); !errors.Is(err, protoregistry.NotFound) {
+		return googlepolicy.FailedPolicy{}, false
+	}
+	var id string
+	if rawID, ok := peek["id"]; ok {
+		_ = json.Unmarshal(rawID, &id)
+	}
+	if id == "" {
+		id = fmt.Sprintf("index_%d", index)
+	}
+	return googlepolicy.FailedPolicy{
+		ID:   id,
+		Type: typeNameFromURL(typeURL),
+		Err:  fmt.Errorf("policy at index %d: %w: unknown proto type %q", index, googlepolicy.ErrPolicyTypeNotFound, typeURL),
+	}, true
+}
+
+func typeNameFromURL(typeURL string) string {
+	if idx := strings.LastIndexByte(typeURL, '/'); idx >= 0 && idx+1 < len(typeURL) {
+		return typeURL[idx+1:]
+	}
+	return typeURL
 }

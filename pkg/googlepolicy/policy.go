@@ -336,6 +336,7 @@ type ProtoPolicyDriver interface {
 // FailedPolicy represents a policy configuration that failed to load or validate.
 type FailedPolicy struct {
 	ID    string
+	Type  string
 	Class PolicyClass
 	Err   error
 }
@@ -402,6 +403,12 @@ func MakePolicySet(revisionID string, rawPolicyConfigs []map[string]any) (*Polic
 			}
 			return "", false
 		},
+		func(rawPolicyConfig map[string]any) string {
+			if t, ok := rawPolicyConfig["type"].(string); ok {
+				return t
+			}
+			return ""
+		},
 		func(prevRaw map[string]any, prevPolicy Policy, newRaw map[string]any, newPolicy Policy) bool {
 			if prevRaw["type"] != newRaw["type"] {
 				return false
@@ -442,6 +449,16 @@ func MakePolicySetFromProtos(policySetID, revisionID string, msgs []proto.Messag
 				}
 			}
 			return "", false
+		},
+		func(msg proto.Message) string {
+			if msg == nil {
+				return ""
+			}
+			pr := msg.ProtoReflect()
+			if pr == nil || pr.Descriptor() == nil {
+				return ""
+			}
+			return string(pr.Descriptor().FullName())
 		},
 		func(prevMsg proto.Message, prevPolicy Policy, newMsg proto.Message, newPolicy Policy) bool {
 			if prevPolicy.PolicyType() != newPolicy.PolicyType() || prevPolicy.PolicyClass() != newPolicy.PolicyClass() {
@@ -490,6 +507,7 @@ func makePolicySet[T any](
 	inputs []T,
 	load func(int, T) (Policy, PolicyClass, error),
 	explicitIDOf func(T) (string, bool),
+	typeOf func(T) string,
 	equal func(prevIn T, prevPolicy Policy, newIn T, newPolicy Policy) bool,
 ) (*PolicySet, error) {
 	ps := &PolicySet{
@@ -504,16 +522,19 @@ func makePolicySet[T any](
 	conflicted := make(map[string]bool)
 	failedIdx := make(map[string]int)
 
-	mergeFailedClass := func(idx int, class PolicyClass) {
+	mergeFailedMeta := func(idx int, policyType string, class PolicyClass) {
+		if ps.FailedPolicies[idx].Type != policyType {
+			ps.FailedPolicies[idx].Type = ""
+		}
 		if ps.FailedPolicies[idx].Class != class {
 			ps.FailedPolicies[idx].Class = ""
 		}
 	}
 
-	recordConflict := func(id string, class PolicyClass) {
+	recordConflict := func(id, policyType string, class PolicyClass) {
 		if conflicted[id] {
 			if idx, ok := failedIdx[id]; ok {
-				mergeFailedClass(idx, class)
+				mergeFailedMeta(idx, policyType, class)
 			}
 			return
 		}
@@ -522,19 +543,21 @@ func makePolicySet[T any](
 		conflictErr := fmt.Errorf("%w: %w: %q", ErrPolicyFailedValidation, ErrDuplicatePolicyID, id)
 		errs = append(errs, conflictErr)
 		if idx, ok := failedIdx[id]; ok {
-			mergeFailedClass(idx, class)
+			mergeFailedMeta(idx, policyType, class)
 			ps.FailedPolicies[idx].Err = errors.Join(ps.FailedPolicies[idx].Err, conflictErr)
 			return
 		}
 		failedIdx[id] = len(ps.FailedPolicies)
 		ps.FailedPolicies = append(ps.FailedPolicies, FailedPolicy{
 			ID:    id,
+			Type:  policyType,
 			Class: class,
 			Err:   conflictErr,
 		})
 	}
 
 	for i, in := range inputs {
+		policyType := typeOf(in)
 		p, class, err := load(i, in)
 		if err != nil {
 			errs = append(errs, err)
@@ -542,24 +565,26 @@ func makePolicySet[T any](
 			if !hasExplicitID {
 				ps.FailedPolicies = append(ps.FailedPolicies, FailedPolicy{
 					ID:    fmt.Sprintf("index_%d", i),
+					Type:  policyType,
 					Class: class,
 					Err:   err,
 				})
 				continue
 			}
 			if idx, exists := failedIdx[id]; exists {
-				mergeFailedClass(idx, class)
+				mergeFailedMeta(idx, policyType, class)
 				ps.FailedPolicies[idx].Err = errors.Join(ps.FailedPolicies[idx].Err, err)
 			} else {
 				failedIdx[id] = len(ps.FailedPolicies)
 				ps.FailedPolicies = append(ps.FailedPolicies, FailedPolicy{
 					ID:    id,
+					Type:  policyType,
 					Class: class,
 					Err:   err,
 				})
 			}
 			if existing, exists := ps.Policies[id]; exists {
-				recordConflict(id, existing.PolicyObj.PolicyClass())
+				recordConflict(id, typeOf(seenInputs[id]), existing.PolicyObj.PolicyClass())
 			}
 			continue
 		}
@@ -567,23 +592,27 @@ func makePolicySet[T any](
 		name := p.PolicyName()
 		if conflicted[name] {
 			if idx, ok := failedIdx[name]; ok {
-				mergeFailedClass(idx, class)
+				mergeFailedMeta(idx, policyType, class)
 			}
 			continue
 		}
 		if _, failed := failedIdx[name]; failed {
-			recordConflict(name, class)
+			recordConflict(name, policyType, class)
 			continue
 		}
 		if existing, exists := ps.Policies[name]; exists {
 			if equal(seenInputs[name], existing.PolicyObj, in, p) {
 				continue
 			}
+			conflictType := policyType
+			if typeOf(seenInputs[name]) != policyType {
+				conflictType = ""
+			}
 			conflictClass := class
 			if existing.PolicyObj.PolicyClass() != class {
 				conflictClass = ""
 			}
-			recordConflict(name, conflictClass)
+			recordConflict(name, conflictType, conflictClass)
 			continue
 		}
 

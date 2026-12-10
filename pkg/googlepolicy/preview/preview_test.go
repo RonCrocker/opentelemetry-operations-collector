@@ -592,8 +592,12 @@ func TestPreviewLogs_FailOpenPolicyErrors(t *testing.T) {
 	outBytes, audit, err := PreviewLogs(logsJSON, tcJSON, FormatAuto)
 	require.NoError(t, err)
 
-	require.NotEmpty(t, audit.PolicyErrors)
+	require.Len(t, audit.PolicyErrors, 1)
 	assert.Equal(t, "dup-id", audit.PolicyErrors[0].PolicyID)
+	assert.Equal(t, "google.telemetry.policy.v1.LogTransformPolicy", audit.PolicyErrors[0].PolicyType)
+	assert.Equal(t, "transformation", audit.PolicyErrors[0].Class)
+	assert.Equal(t, "policy_failed_validation", audit.PolicyErrors[0].ErrorType)
+	assert.NotEmpty(t, audit.PolicyErrors[0].Error)
 
 	outLogs, err := (&plog.JSONUnmarshaler{}).UnmarshalLogs(outBytes)
 	require.NoError(t, err)
@@ -625,4 +629,284 @@ func TestPreviewLogsData_DoesNotMutateInput(t *testing.T) {
 	_, hasNew := inAttrs.Get("new_key")
 	assert.True(t, hasOld)
 	assert.False(t, hasNew)
+}
+
+func TestPreviewLogs_UnimplementedPolicyAndMixedPolicySet(t *testing.T) {
+	validLogTx := &policyv1.LogTransformPolicy{
+		Id: "valid-log-tx",
+		Additions: []*policyv1.LogAddition{
+			{
+				Target: &policyv1.LogTargetSelector{
+					Target: &policyv1.LogTargetSelector_LogAttributePath{
+						LogAttributePath: &policyv1.AttributePath{Segments: []string{"ok"}},
+					},
+				},
+				Source: &policyv1.LogAddition_Value{
+					Value: &policyv1.Value{Kind: &policyv1.Value_StringValue{StringValue: "yes"}},
+				},
+			},
+		},
+	}
+	metricFilter := &policyv1.MetricFilterPolicy{
+		Id:     "metric-filter",
+		Action: policyv1.Action_ACTION_DROP.Enum(),
+		Matchers: []*policyv1.MetricMatcher{
+			{
+				Target: &policyv1.MetricFieldSelector{
+					Target: &policyv1.MetricFieldSelector_DescriptorField{
+						DescriptorField: policyv1.MetricDescriptorField_METRIC_DESCRIPTOR_FIELD_NAME,
+					},
+				},
+				Predicate: &policyv1.Predicate{
+					Kind: &policyv1.Predicate_Glob{Glob: "debug.*"},
+				},
+			},
+		},
+	}
+	traceFilter := &policyv1.TraceFilterPolicy{
+		Id: "trace-filter",
+		Matchers: []*policyv1.TraceMatcher{
+			{
+				Target: &policyv1.TraceFieldSelector{
+					Target: &policyv1.TraceFieldSelector_RecordField{
+						RecordField: policyv1.SpanRecordField_SPAN_RECORD_FIELD_NAME,
+					},
+				},
+				Predicate: &policyv1.Predicate{
+					Kind: &policyv1.Predicate_Glob{Glob: "/healthz"},
+				},
+			},
+		},
+	}
+	traceSampling := &policyv1.TraceSamplingPolicy{
+		Id:              "trace-sampling",
+		SamplingPercent: 50.0,
+	}
+	fileLogSrc := &policyv1.FileLogSourcePolicy{
+		Id:            "file-log-src",
+		IncludedPaths: []string{"/var/log/*.log"},
+	}
+	journaldSrc := &policyv1.JournaldSourcePolicy{Id: "journald-src"}
+	winEventSrc := &policyv1.WindowsEventLogSourcePolicy{
+		Id:       "win-event-src",
+		Channels: []string{"System"},
+	}
+	hostMetricsSrc := &policyv1.HostMetricsSourcePolicy{Id: "host-metrics-src"}
+	iisSrc := &policyv1.IisSourcePolicy{Id: "iis-src"}
+	unimplTraceTx := &policyv1.TraceTransformPolicy{Id: "unimpl-trace-tx"}
+
+	tc := &xdsv1.TelemetryCollector{
+		Policies: []*anypb.Any{
+			mustAny(t, validLogTx),
+			mustAny(t, metricFilter),
+			mustAny(t, traceFilter),
+			mustAny(t, traceSampling),
+			mustAny(t, fileLogSrc),
+			mustAny(t, journaldSrc),
+			mustAny(t, winEventSrc),
+			mustAny(t, hostMetricsSrc),
+			mustAny(t, iisSrc),
+			mustAny(t, unimplTraceTx),
+		},
+	}
+	tcJSON, err := protojson.Marshal(tc)
+	require.NoError(t, err)
+
+	ld := plog.NewLogs()
+	ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+	logsJSON, err := (&plog.JSONMarshaler{}).MarshalLogs(ld)
+	require.NoError(t, err)
+
+	outBytes, audit, err := PreviewLogs(logsJSON, tcJSON, FormatAuto)
+	require.NoError(t, err)
+
+	// Only the genuinely unimplemented TraceTransformPolicy should be reported.
+	require.Len(t, audit.PolicyErrors, 1)
+	assert.Equal(t, "unimpl-trace-tx", audit.PolicyErrors[0].PolicyID)
+	assert.Equal(t, "google.telemetry.policy.v1.TraceTransformPolicy", audit.PolicyErrors[0].PolicyType)
+	assert.Empty(t, audit.PolicyErrors[0].Class)
+	assert.Equal(t, "policy_type_not_found", audit.PolicyErrors[0].ErrorType)
+	assert.Contains(t, audit.PolicyErrors[0].Error, "google.telemetry.policy.v1.TraceTransformPolicy")
+
+	outLogs, err := (&plog.JSONUnmarshaler{}).UnmarshalLogs(outBytes)
+	require.NoError(t, err)
+	v, ok := outLogs.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0).Attributes().Get("ok")
+	require.True(t, ok)
+	assert.Equal(t, "yes", v.Str())
+}
+
+func TestPreviewLogs_UnknownAnyTypeURL(t *testing.T) {
+	ld := plog.NewLogs()
+	ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+	logsJSON, err := (&plog.JSONMarshaler{}).MarshalLogs(ld)
+	require.NoError(t, err)
+	logsProto, err := (&plog.ProtoMarshaler{}).MarshalLogs(ld)
+	require.NoError(t, err)
+
+	t.Run("json_unknown_any_fails_open", func(t *testing.T) {
+		tcJSON := []byte(`{
+			"policySetRevision": "projects/p/locations/l/policySets/ps/revisions/1",
+			"policies": [
+				{
+					"@type": "type.googleapis.com/google.telemetry.policy.v1.FuturePolicy",
+					"id": "future-with-id",
+					"someField": "abc"
+				},
+				{
+					"@type": "type.googleapis.com/google.telemetry.policy.v1.FuturePolicy",
+					"id": 42
+				},
+				{
+					"@type": "type.googleapis.com/google.telemetry.policy.v1.LogTransformPolicy",
+					"id": "valid-add",
+					"additions": [
+						{
+							"target": {"logAttributePath": {"segments": ["ok"]}},
+							"value": {"stringValue": "yes"}
+						}
+					]
+				}
+			]
+		}`)
+
+		outBytes, audit, err := PreviewLogs(logsJSON, tcJSON, FormatAuto)
+		require.NoError(t, err)
+
+		require.Len(t, audit.PolicyErrors, 2)
+		assert.Equal(t, "future-with-id", audit.PolicyErrors[0].PolicyID)
+		assert.Equal(t, "google.telemetry.policy.v1.FuturePolicy", audit.PolicyErrors[0].PolicyType)
+		assert.Empty(t, audit.PolicyErrors[0].Class)
+		assert.Equal(t, "policy_type_not_found", audit.PolicyErrors[0].ErrorType)
+
+		assert.Equal(t, "index_1", audit.PolicyErrors[1].PolicyID)
+		assert.Equal(t, "google.telemetry.policy.v1.FuturePolicy", audit.PolicyErrors[1].PolicyType)
+		assert.Equal(t, "policy_type_not_found", audit.PolicyErrors[1].ErrorType)
+
+		outLogs, err := (&plog.JSONUnmarshaler{}).UnmarshalLogs(outBytes)
+		require.NoError(t, err)
+		v, ok := outLogs.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0).Attributes().Get("ok")
+		require.True(t, ok)
+		assert.Equal(t, "yes", v.Str())
+	})
+
+	t.Run("json_known_type_with_unknown_field_still_errors", func(t *testing.T) {
+		badJSON := []byte(`{
+			"policies": [
+				{
+					"@type": "type.googleapis.com/google.telemetry.policy.v1.LogTransformPolicy",
+					"id": "bad",
+					"notARealField": true
+				}
+			]
+		}`)
+		_, _, err := PreviewLogs(logsJSON, badJSON, FormatJSON)
+		require.Error(t, err)
+	})
+
+	t.Run("json_array_unknown_type", func(t *testing.T) {
+		arrJSON := []byte(`[{"type": "trace_transform", "id": "arr-tx"}]`)
+		_, audit, err := PreviewLogs(logsJSON, arrJSON, FormatAuto)
+		require.NoError(t, err)
+		require.Len(t, audit.PolicyErrors, 1)
+		assert.Equal(t, "arr-tx", audit.PolicyErrors[0].PolicyID)
+		assert.Equal(t, "trace_transform", audit.PolicyErrors[0].PolicyType)
+		assert.Equal(t, "policy_type_not_found", audit.PolicyErrors[0].ErrorType)
+	})
+
+	t.Run("protobuf_unknown_any_fails_open", func(t *testing.T) {
+		validAdd := &policyv1.LogTransformPolicy{
+			Id: "valid-add",
+			Additions: []*policyv1.LogAddition{
+				{
+					Target: &policyv1.LogTargetSelector{
+						Target: &policyv1.LogTargetSelector_LogAttributePath{
+							LogAttributePath: &policyv1.AttributePath{Segments: []string{"ok"}},
+						},
+					},
+					Source: &policyv1.LogAddition_Value{
+						Value: &policyv1.Value{Kind: &policyv1.Value_StringValue{StringValue: "yes"}},
+					},
+				},
+			},
+		}
+		tc := &xdsv1.TelemetryCollector{
+			Policies: []*anypb.Any{
+				{
+					TypeUrl: "type.googleapis.com/google.telemetry.policy.v1.FuturePolicy",
+					Value:   []byte{0x0a, 0x01, 'x'},
+				},
+				mustAny(t, validAdd),
+			},
+		}
+		tcProto, err := proto.Marshal(tc)
+		require.NoError(t, err)
+
+		outBytes, audit, err := PreviewLogs(logsProto, tcProto, FormatProtobuf)
+		require.NoError(t, err)
+
+		require.Len(t, audit.PolicyErrors, 1)
+		assert.Equal(t, "index_0", audit.PolicyErrors[0].PolicyID)
+		assert.Equal(t, "google.telemetry.policy.v1.FuturePolicy", audit.PolicyErrors[0].PolicyType)
+		assert.Empty(t, audit.PolicyErrors[0].Class)
+		assert.Equal(t, "policy_type_not_found", audit.PolicyErrors[0].ErrorType)
+
+		outLogs, err := (&plog.ProtoUnmarshaler{}).UnmarshalLogs(outBytes)
+		require.NoError(t, err)
+		v, ok := outLogs.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0).Attributes().Get("ok")
+		require.True(t, ok)
+		assert.Equal(t, "yes", v.Str())
+	})
+}
+
+func TestPreviewLogs_CrossTypeDuplicateIDClearsPolicyType(t *testing.T) {
+	filter := &policyv1.LogFilterPolicy{
+		Id:     "shared-id",
+		Action: policyv1.Action_ACTION_DROP.Enum(),
+		Matchers: []*policyv1.LogMatcher{
+			{
+				Target: &policyv1.LogFieldSelector{
+					Target: &policyv1.LogFieldSelector_RecordField{
+						RecordField: policyv1.LogRecordField_LOG_RECORD_FIELD_SEVERITY_TEXT,
+					},
+				},
+				Predicate: &policyv1.Predicate{
+					Kind: &policyv1.Predicate_Glob{Glob: "DEBUG"},
+				},
+			},
+		},
+	}
+	transform := &policyv1.LogTransformPolicy{
+		Id: "shared-id",
+		Additions: []*policyv1.LogAddition{
+			{
+				Target: &policyv1.LogTargetSelector{
+					Target: &policyv1.LogTargetSelector_LogAttributePath{
+						LogAttributePath: &policyv1.AttributePath{Segments: []string{"k"}},
+					},
+				},
+				Source: &policyv1.LogAddition_Value{
+					Value: &policyv1.Value{Kind: &policyv1.Value_StringValue{StringValue: "v"}},
+				},
+			},
+		},
+	}
+
+	tcProto, err := proto.Marshal(&xdsv1.TelemetryCollector{
+		Policies: []*anypb.Any{mustAny(t, filter), mustAny(t, transform)},
+	})
+	require.NoError(t, err)
+
+	ld := plog.NewLogs()
+	ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+	logsProto, err := (&plog.ProtoMarshaler{}).MarshalLogs(ld)
+	require.NoError(t, err)
+
+	_, audit, err := PreviewLogs(logsProto, tcProto, FormatProtobuf)
+	require.NoError(t, err)
+
+	require.Len(t, audit.PolicyErrors, 1)
+	assert.Equal(t, "shared-id", audit.PolicyErrors[0].PolicyID)
+	assert.Empty(t, audit.PolicyErrors[0].PolicyType)
+	assert.Equal(t, "transformation", audit.PolicyErrors[0].Class)
+	assert.Equal(t, "policy_failed_validation", audit.PolicyErrors[0].ErrorType)
 }

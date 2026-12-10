@@ -1,0 +1,70 @@
+{
+  "policySetRevision": "projects/demo/locations/global/policySets/sample-errors/revisions/1",
+  "policies": [
+    {
+      "@type": "type.googleapis.com/google.telemetry.policy.v1.LogFilterPolicy",
+      "id": "01-valid-drop-debug",
+      "action": "ACTION_DROP",
+      "matchers": [
+        {
+          "target": {
+            "recordField": "LOG_RECORD_FIELD_SEVERITY_TEXT"
+          },
+          "predicate": {
+            "equality": {
+              "stringValue": "DEBUG"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "@type": "type.googleapis.com/google.telemetry.policy.v1.MetricFilterPolicy",
+      "id": "02-valid-metric-filter",
+      "action": "ACTION_DROP",
+      "matchers": [
+        {
+          "target": {
+            "descriptorField": "METRIC_DESCRIPTOR_FIELD_NAME"
+          },
+          "predicate": {
+            "glob": "debug.*"
+          }
+        }
+      ]
+    },
+    {
+      "@type": "type.googleapis.com/google.telemetry.policy.v1.TraceTransformPolicy",
+      "id": "03-unimplemented-trace-transform",
+      "additions": [
+        {
+          "target": {
+            "spanAttributePath": {
+              "segments": ["env"]
+            }
+          },
+          "value": {
+            "stringValue": "prod"
+          }
+        }
+      ]
+    },
+    {
+      "@type": "type.googleapis.com/google.telemetry.policy.v1.LogTransformPolicy",
+      "id": "04-invalid-empty-regex",
+      "redactions": [
+        {
+          "target": {
+            "recordField": "LOG_RECORD_FIELD_BODY"
+          },
+          "regex": ""
+        }
+      ]
+    },
+    {
+      "@type": "type.googleapis.com/google.telemetry.policy.v1.FuturePolicy",
+      "id": "05-unknown-future-policy",
+      "description": "Example of an unrecognized google.protobuf.Any type URL"
+    }
+  ]
+}

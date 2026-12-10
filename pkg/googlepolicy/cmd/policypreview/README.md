@@ -50,6 +50,7 @@ Ready-to-run inputs and example outputs live in [`../sample_data`](../sample_dat
 - [`sample-logs.json`](../sample_data/sample-logs.json) — 12 OTLP log records across 4 services (`background-worker`, `checkout`, `frontend`, `payments`).
 - [`sample-policies.json`](../sample_data/sample-policies.json) — 3 core policies covering `ACTION_DROP` with container pruning, `ACTION_KEEP` override, and a 4-stage `LogTransformPolicy` with applied and skipped steps.
 - [`sample-policies-advanced.json`](../sample_data/sample-policies-advanced.json) — self-contained superset adding multi-policy `policy_id` ordering, a Filter Pass 2 drop, additional conflict/type-mismatch reasons, and fail-open `policy_errors`.
+- [`sample-policies-errors.json`](../sample_data/sample-policies-errors.json) — focused fail-open `policy_errors` example mixing a valid log filter, a valid metric filter (ignored for logs), an unimplemented `TraceTransformPolicy`, an invalid `LogTransformPolicy`, and an unrecognized `@type` URL.
 - [`out-logs.json`](../sample_data/out-logs.json) and [`out-audit.json`](../sample_data/out-audit.json) — generated outputs from running `sample-policies.json` against `sample-logs.json`.
 - [`generate_sample_logs.py`](../sample_data/generate_sample_logs.py) — helper script to regenerate the sample logs with `telemetrygen`.
 
@@ -72,6 +73,24 @@ go run ./cmd/policypreview \
   --out-logs ./cmd/sample_data/out-logs-advanced.json \
   --out-audit ./cmd/sample_data/out-audit-advanced.json
 ```
+
+To see how unsupported, unknown, and invalid policies are reported in `policy_errors` while valid policies still run fail-open:
+
+```bash
+go run ./cmd/policypreview \
+  --logs ./cmd/sample_data/sample-logs.json \
+  --policies ./cmd/sample_data/sample-policies-errors.json \
+  --out-logs ./cmd/sample_data/out-logs-errors.json \
+  --out-audit ./cmd/sample_data/out-audit-errors.json
+
+# Inspect just the top-level policy_errors array:
+jq '.policy_errors' ./cmd/sample_data/out-audit-errors.json
+```
+
+In `out-audit-errors.json`:
+- `01-valid-drop-debug` still applies, dropping and pruning the `DEBUG` log batches (`background-worker` and `checkout`).
+- `02-valid-metric-filter` is a valid implemented policy for another signal, so it is quietly ignored and does **not** appear in `policy_errors`.
+- `policy_errors` lists `03-unimplemented-trace-transform` (`"error_type": "policy_type_not_found"`), `04-invalid-empty-regex` (`"error_type": "policy_failed_validation"`, `"class": "transformation"`), and `05-unknown-future-policy` (`"error_type": "policy_type_not_found"`). *(Note: unlike `policypreview`'s fail-open evaluation, a live Collector receiving this revision over xDS would NACK the entire revision whenever `policy_errors` is non-empty.)*
 
 To regenerate the sample logs (requires `telemetrygen`):
 
@@ -128,4 +147,4 @@ The response is a JSON object `{ "logs": ..., "audit": ... }` (with `logs` base6
   - `output_location`: `{ "resource_index", "scope_index", "log_index" }` in the pruned output `LogsData` (or `null` if dropped)
   - `filter_pass_1` / `filter_pass_2`: `{ "decision": "keep" | "drop" | "pass_through", "matched_policies": [...] }`
   - `transforms`: One object per matched `LogTransformPolicy` (in ascending `policy_id` order), containing `rename`, `add`, `remove`, and `redact` arrays with `{ "target", "applied", "reason" }` for each step
-- **Top-level `policy_errors`:** Fail-open compilation/validation errors for any invalid or conflicting policies in the `PolicySet`.
+- **Top-level `policy_errors`:** Fail-open errors for any unsupported, invalid, or conflicting policies in the `PolicySet`, with `{ "policy_id", "policy_type", "class", "error_type", "error" }` (where `error_type` uses `googlepolicy.ClassifyPolicyError`, e.g. `"policy_type_not_found"` or `"policy_failed_validation"`).
