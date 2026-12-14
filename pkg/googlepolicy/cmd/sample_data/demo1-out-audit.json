@@ -1,0 +1,623 @@
+{
+  "resources": [
+    {
+      "pruned": true,
+      "scopes": [
+        {
+          "pruned": true,
+          "logs": [
+            {
+              "outcome": "dropped",
+              "output_location": null,
+              "filter_pass_1": {
+                "decision": "drop",
+                "matched_policies": [
+                  {
+                    "policy_id": "01-drop-prod-debug",
+                    "action": "ACTION_DROP"
+                  }
+                ]
+              }
+            },
+            {
+              "outcome": "dropped",
+              "output_location": null,
+              "filter_pass_1": {
+                "decision": "drop",
+                "matched_policies": [
+                  {
+                    "policy_id": "01-drop-prod-debug",
+                    "action": "ACTION_DROP"
+                  }
+                ]
+              }
+            },
+            {
+              "outcome": "dropped",
+              "output_location": null,
+              "filter_pass_1": {
+                "decision": "drop",
+                "matched_policies": [
+                  {
+                    "policy_id": "01-drop-prod-debug",
+                    "action": "ACTION_DROP"
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pruned": false,
+      "scopes": [
+        {
+          "pruned": false,
+          "logs": [
+            {
+              "outcome": "kept",
+              "output_location": {
+                "resource_index": 0,
+                "scope_index": 0,
+                "log_index": 0
+              },
+              "filter_pass_1": {
+                "decision": "keep",
+                "matched_policies": [
+                  {
+                    "policy_id": "01-drop-prod-debug",
+                    "action": "ACTION_DROP"
+                  },
+                  {
+                    "policy_id": "02-keep-checkout",
+                    "action": "ACTION_KEEP"
+                  }
+                ]
+              }
+            },
+            {
+              "outcome": "kept",
+              "output_location": {
+                "resource_index": 0,
+                "scope_index": 0,
+                "log_index": 1
+              },
+              "filter_pass_1": {
+                "decision": "keep",
+                "matched_policies": [
+                  {
+                    "policy_id": "01-drop-prod-debug",
+                    "action": "ACTION_DROP"
+                  },
+                  {
+                    "policy_id": "02-keep-checkout",
+                    "action": "ACTION_KEEP"
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pruned": false,
+      "scopes": [
+        {
+          "pruned": false,
+          "logs": [
+            {
+              "outcome": "transformed",
+              "output_location": {
+                "resource_index": 1,
+                "scope_index": 0,
+                "log_index": 0
+              },
+              "filter_pass_1": {
+                "decision": "pass_through",
+                "matched_policies": []
+              },
+              "transforms": [
+                {
+                  "policy_id": "03-normalize-frontend",
+                  "rename": [
+                    {
+                      "target": "log_attribute[old_key] -\u003e log_attribute[new_key]",
+                      "applied": true,
+                      "reason": "renamed"
+                    },
+                    {
+                      "target": "log_attribute[missing_key] -\u003e log_attribute[other_key]",
+                      "applied": false,
+                      "reason": "source_absent"
+                    }
+                  ],
+                  "add": [
+                    {
+                      "target": "log_attribute[env]",
+                      "applied": false,
+                      "reason": "target_exists_no_upsert"
+                    },
+                    {
+                      "target": "log_attribute[region]",
+                      "applied": true,
+                      "reason": "added"
+                    }
+                  ],
+                  "remove": [
+                    {
+                      "target": "log_attribute[debug_hint]",
+                      "applied": true,
+                      "reason": "removed"
+                    },
+                    {
+                      "target": "log_attribute[nonexistent]",
+                      "applied": false,
+                      "reason": "target_absent"
+                    }
+                  ],
+                  "redact": [
+                    {
+                      "target": "log_attribute[user.email]",
+                      "applied": true,
+                      "reason": "redacted"
+                    },
+                    {
+                      "target": "record_field[BODY]",
+                      "applied": false,
+                      "reason": "regex_no_match"
+                    }
+                  ]
+                }
+              ],
+              "filter_pass_2": {
+                "decision": "pass_through",
+                "matched_policies": []
+              }
+            },
+            {
+              "outcome": "transformed",
+              "output_location": {
+                "resource_index": 1,
+                "scope_index": 0,
+                "log_index": 1
+              },
+              "filter_pass_1": {
+                "decision": "pass_through",
+                "matched_policies": []
+              },
+              "transforms": [
+                {
+                  "policy_id": "03-normalize-frontend",
+                  "rename": [
+                    {
+                      "target": "log_attribute[old_key] -\u003e log_attribute[new_key]",
+                      "applied": true,
+                      "reason": "renamed"
+                    },
+                    {
+                      "target": "log_attribute[missing_key] -\u003e log_attribute[other_key]",
+                      "applied": false,
+                      "reason": "source_absent"
+                    }
+                  ],
+                  "add": [
+                    {
+                      "target": "log_attribute[env]",
+                      "applied": false,
+                      "reason": "target_exists_no_upsert"
+                    },
+                    {
+                      "target": "log_attribute[region]",
+                      "applied": true,
+                      "reason": "added"
+                    }
+                  ],
+                  "remove": [
+                    {
+                      "target": "log_attribute[debug_hint]",
+                      "applied": true,
+                      "reason": "removed"
+                    },
+                    {
+                      "target": "log_attribute[nonexistent]",
+                      "applied": false,
+                      "reason": "target_absent"
+                    }
+                  ],
+                  "redact": [
+                    {
+                      "target": "log_attribute[user.email]",
+                      "applied": true,
+                      "reason": "redacted"
+                    },
+                    {
+                      "target": "record_field[BODY]",
+                      "applied": false,
+                      "reason": "regex_no_match"
+                    }
+                  ]
+                }
+              ],
+              "filter_pass_2": {
+                "decision": "pass_through",
+                "matched_policies": []
+              }
+            },
+            {
+              "outcome": "transformed",
+              "output_location": {
+                "resource_index": 1,
+                "scope_index": 0,
+                "log_index": 2
+              },
+              "filter_pass_1": {
+                "decision": "pass_through",
+                "matched_policies": []
+              },
+              "transforms": [
+                {
+                  "policy_id": "03-normalize-frontend",
+                  "rename": [
+                    {
+                      "target": "log_attribute[old_key] -\u003e log_attribute[new_key]",
+                      "applied": true,
+                      "reason": "renamed"
+                    },
+                    {
+                      "target": "log_attribute[missing_key] -\u003e log_attribute[other_key]",
+                      "applied": false,
+                      "reason": "source_absent"
+                    }
+                  ],
+                  "add": [
+                    {
+                      "target": "log_attribute[env]",
+                      "applied": false,
+                      "reason": "target_exists_no_upsert"
+                    },
+                    {
+                      "target": "log_attribute[region]",
+                      "applied": true,
+                      "reason": "added"
+                    }
+                  ],
+                  "remove": [
+                    {
+                      "target": "log_attribute[debug_hint]",
+                      "applied": true,
+                      "reason": "removed"
+                    },
+                    {
+                      "target": "log_attribute[nonexistent]",
+                      "applied": false,
+                      "reason": "target_absent"
+                    }
+                  ],
+                  "redact": [
+                    {
+                      "target": "log_attribute[user.email]",
+                      "applied": true,
+                      "reason": "redacted"
+                    },
+                    {
+                      "target": "record_field[BODY]",
+                      "applied": false,
+                      "reason": "regex_no_match"
+                    }
+                  ]
+                }
+              ],
+              "filter_pass_2": {
+                "decision": "pass_through",
+                "matched_policies": []
+              }
+            },
+            {
+              "outcome": "transformed",
+              "output_location": {
+                "resource_index": 1,
+                "scope_index": 0,
+                "log_index": 3
+              },
+              "filter_pass_1": {
+                "decision": "pass_through",
+                "matched_policies": []
+              },
+              "transforms": [
+                {
+                  "policy_id": "03-normalize-frontend",
+                  "rename": [
+                    {
+                      "target": "log_attribute[old_key] -\u003e log_attribute[new_key]",
+                      "applied": true,
+                      "reason": "renamed"
+                    },
+                    {
+                      "target": "log_attribute[missing_key] -\u003e log_attribute[other_key]",
+                      "applied": false,
+                      "reason": "source_absent"
+                    }
+                  ],
+                  "add": [
+                    {
+                      "target": "log_attribute[env]",
+                      "applied": false,
+                      "reason": "target_exists_no_upsert"
+                    },
+                    {
+                      "target": "log_attribute[region]",
+                      "applied": true,
+                      "reason": "added"
+                    }
+                  ],
+                  "remove": [
+                    {
+                      "target": "log_attribute[debug_hint]",
+                      "applied": true,
+                      "reason": "removed"
+                    },
+                    {
+                      "target": "log_attribute[nonexistent]",
+                      "applied": false,
+                      "reason": "target_absent"
+                    }
+                  ],
+                  "redact": [
+                    {
+                      "target": "log_attribute[user.email]",
+                      "applied": true,
+                      "reason": "redacted"
+                    },
+                    {
+                      "target": "record_field[BODY]",
+                      "applied": false,
+                      "reason": "regex_no_match"
+                    }
+                  ]
+                }
+              ],
+              "filter_pass_2": {
+                "decision": "pass_through",
+                "matched_policies": []
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pruned": false,
+      "scopes": [
+        {
+          "pruned": false,
+          "logs": [
+            {
+              "outcome": "kept",
+              "output_location": {
+                "resource_index": 2,
+                "scope_index": 0,
+                "log_index": 0
+              },
+              "filter_pass_1": {
+                "decision": "pass_through",
+                "matched_policies": []
+              }
+            },
+            {
+              "outcome": "kept",
+              "output_location": {
+                "resource_index": 2,
+                "scope_index": 0,
+                "log_index": 1
+              },
+              "filter_pass_1": {
+                "decision": "pass_through",
+                "matched_policies": []
+              }
+            },
+            {
+              "outcome": "kept",
+              "output_location": {
+                "resource_index": 2,
+                "scope_index": 0,
+                "log_index": 2
+              },
+              "filter_pass_1": {
+                "decision": "pass_through",
+                "matched_policies": []
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pruned": true,
+      "scopes": [
+        {
+          "pruned": true,
+          "logs": [
+            {
+              "outcome": "dropped",
+              "output_location": null,
+              "filter_pass_1": {
+                "decision": "drop",
+                "matched_policies": [
+                  {
+                    "policy_id": "01-drop-prod-debug",
+                    "action": "ACTION_DROP"
+                  }
+                ]
+              }
+            },
+            {
+              "outcome": "dropped",
+              "output_location": null,
+              "filter_pass_1": {
+                "decision": "drop",
+                "matched_policies": [
+                  {
+                    "policy_id": "01-drop-prod-debug",
+                    "action": "ACTION_DROP"
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pruned": false,
+      "scopes": [
+        {
+          "pruned": false,
+          "logs": [
+            {
+              "outcome": "kept",
+              "output_location": {
+                "resource_index": 3,
+                "scope_index": 0,
+                "log_index": 0
+              },
+              "filter_pass_1": {
+                "decision": "pass_through",
+                "matched_policies": []
+              }
+            },
+            {
+              "outcome": "kept",
+              "output_location": {
+                "resource_index": 3,
+                "scope_index": 0,
+                "log_index": 1
+              },
+              "filter_pass_1": {
+                "decision": "pass_through",
+                "matched_policies": []
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pruned": false,
+      "scopes": [
+        {
+          "pruned": false,
+          "logs": [
+            {
+              "outcome": "kept",
+              "output_location": {
+                "resource_index": 4,
+                "scope_index": 0,
+                "log_index": 0
+              },
+              "filter_pass_1": {
+                "decision": "keep",
+                "matched_policies": [
+                  {
+                    "policy_id": "02-keep-checkout",
+                    "action": "ACTION_KEEP"
+                  }
+                ]
+              }
+            },
+            {
+              "outcome": "kept",
+              "output_location": {
+                "resource_index": 4,
+                "scope_index": 0,
+                "log_index": 1
+              },
+              "filter_pass_1": {
+                "decision": "keep",
+                "matched_policies": [
+                  {
+                    "policy_id": "02-keep-checkout",
+                    "action": "ACTION_KEEP"
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pruned": true,
+      "scopes": [
+        {
+          "pruned": true,
+          "logs": [
+            {
+              "outcome": "dropped",
+              "output_location": null,
+              "filter_pass_1": {
+                "decision": "drop",
+                "matched_policies": [
+                  {
+                    "policy_id": "01-drop-prod-debug",
+                    "action": "ACTION_DROP"
+                  }
+                ]
+              }
+            },
+            {
+              "outcome": "dropped",
+              "output_location": null,
+              "filter_pass_1": {
+                "decision": "drop",
+                "matched_policies": [
+                  {
+                    "policy_id": "01-drop-prod-debug",
+                    "action": "ACTION_DROP"
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pruned": true,
+      "scopes": [
+        {
+          "pruned": true,
+          "logs": [
+            {
+              "outcome": "dropped",
+              "output_location": null,
+              "filter_pass_1": {
+                "decision": "drop",
+                "matched_policies": [
+                  {
+                    "policy_id": "01-drop-prod-debug",
+                    "action": "ACTION_DROP"
+                  }
+                ]
+              }
+            },
+            {
+              "outcome": "dropped",
+              "output_location": null,
+              "filter_pass_1": {
+                "decision": "drop",
+                "matched_policies": [
+                  {
+                    "policy_id": "01-drop-prod-debug",
+                    "action": "ACTION_DROP"
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

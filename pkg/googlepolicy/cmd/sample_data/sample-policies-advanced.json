@@ -3,7 +3,7 @@
   "policies": [
     {
       "@type": "type.googleapis.com/google.telemetry.policy.v1.LogFilterPolicy",
-      "id": "01-drop-debug",
+      "id": "01-drop-prod-debug",
       "action": "ACTION_DROP",
       "matchers": [
         {
@@ -13,6 +13,18 @@
           "predicate": {
             "equality": {
               "stringValue": "DEBUG"
+            }
+          }
+        },
+        {
+          "target": {
+            "logAttributePath": {
+              "segments": ["env"]
+            }
+          },
+          "predicate": {
+            "equality": {
+              "stringValue": "prod"
             }
           }
         }

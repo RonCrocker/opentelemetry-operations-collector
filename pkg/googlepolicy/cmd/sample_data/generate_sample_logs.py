@@ -23,6 +23,8 @@ binary Protobuf.
 Examples:
   ./generate_sample_logs.py --format json --output sample-logs.json
   ./generate_sample_logs.py --format protobuf --output sample-logs.pb
+  ./generate_sample_logs.py --scenario demo1 --format json --output demo1-raw-logs.json
+  ./generate_sample_logs.py --all --format json --output-dir .
 """
 
 from __future__ import annotations
@@ -42,7 +44,7 @@ from typing import Any
 
 # Each entry becomes one `telemetrygen logs` invocation so the resulting file
 # contains a mix of services, severities, and attributes worth demoing.
-SAMPLE_BATCHES: list[dict[str, Any]] = [
+BASE_BATCHES: list[dict[str, Any]] = [
     {
         "count": 3,
         "severity_text": "DEBUG",
@@ -79,11 +81,80 @@ SAMPLE_BATCHES: list[dict[str, Any]] = [
         "body": "Upstream payment gateway timeout",
         "otlp_attributes": ['service.name="payments"'],
         "telemetry_attributes": [
+            'env="prod"',
             "http.response.status_code=504",
             "retryable=true",
         ],
     },
 ]
+
+# Demo-specific batches appended after BASE_BATCHES so every demo dataset starts
+# with the baseline logs from sample-logs.json.
+DEMO_ADDITIONS: dict[str, list[dict[str, Any]]] = {
+    "demo1": [
+        {
+            "count": 2,
+            "severity_text": "DEBUG",
+            "severity_number": 5,
+            "body": "Job execution stalled waiting for lock",
+            "otlp_attributes": ['service.name="background-worker"'],
+            "telemetry_attributes": [
+                'env="prod"',
+                'queue="billing"',
+                "lock.wait_ms=15000",
+                'job.id="job-9042"',
+            ],
+        },
+        {
+            "count": 2,
+            "severity_text": "DEBUG",
+            "severity_number": 5,
+            "body": "Job lock acquired and completed",
+            "otlp_attributes": ['service.name="background-worker"'],
+            "telemetry_attributes": [
+                'env="staging"',
+                'queue="billing"',
+                "lock.wait_ms=12",
+            ],
+        },
+        {
+            "count": 2,
+            "severity_text": "DEBUG",
+            "severity_number": 5,
+            "body": "Applying promo code calculation",
+            "otlp_attributes": ['service.name="checkout"'],
+            "telemetry_attributes": [
+                'env="staging"',
+                "cart.items=1",
+                "promo.applied=false",
+            ],
+        },
+        {
+            "count": 2,
+            "severity_text": "DEBUG",
+            "severity_number": 5,
+            "body": "Session token refreshed for secret-42",
+            "otlp_attributes": ['service.name="frontend"'],
+            "telemetry_attributes": [
+                'env="prod"',
+                "cache.hit=false",
+                'user.email="bob@example.com"',
+            ],
+        },
+        {
+            "count": 2,
+            "severity_text": "DEBUG",
+            "severity_number": 5,
+            "body": "Retrying upstream payment gateway request",
+            "otlp_attributes": ['service.name="payments"'],
+            "telemetry_attributes": [
+                'env="prod"',
+                "retry.attempt=2",
+                "retryable=true",
+            ],
+        },
+    ],
+}
 
 # Uses the repo's existing plog module to produce canonical OTLP JSON without
 # requiring any third-party Python protobuf packages.
@@ -323,7 +394,9 @@ def proto_to_json(proto_bytes: bytes, compact: bool) -> tuple[bytes, int, int]:
     return out, len(resource_logs), log_count
 
 
-def capture_logs(telemetrygen_bin: str, port: int) -> tuple[bytes, int]:
+def capture_logs(
+    telemetrygen_bin: str, port: int, batches: list[dict[str, Any]]
+) -> tuple[bytes, int]:
     server = _CaptureServer(port)
     actual_port = server.server_address[1]
     endpoint = f"127.0.0.1:{actual_port}"
@@ -334,7 +407,7 @@ def capture_logs(telemetrygen_bin: str, port: int) -> tuple[bytes, int]:
     thread.start()
 
     try:
-        for batch in SAMPLE_BATCHES:
+        for batch in batches:
             cmd = [
                 telemetrygen_bin,
                 "logs",
@@ -379,8 +452,20 @@ def capture_logs(telemetrygen_bin: str, port: int) -> tuple[bytes, int]:
     return bytes(server.payload), server.request_count
 
 
+def default_output_name(scenario: str, fmt: str) -> str:
+    ext = ".json" if fmt == "json" else ".pb"
+    stem = "sample-logs" if scenario == "base" else f"{scenario}-raw-logs"
+    return f"{stem}{ext}"
+
+
+def scenario_batches(scenario: str) -> list[dict[str, Any]]:
+    if scenario == "base":
+        return list(BASE_BATCHES)
+    return [*BASE_BATCHES, *DEMO_ADDITIONS[scenario]]
+
+
 def resolve_format_and_output(
-    fmt: str | None, output: str | None
+    fmt: str | None, output: str | None, scenario: str = "base"
 ) -> tuple[str, str]:
     if fmt is None:
         if output and output != "-" and Path(output).suffix.lower() in (".pb", ".binpb"):
@@ -388,13 +473,50 @@ def resolve_format_and_output(
         else:
             fmt = "json"
     if output is None:
-        output = "sample-logs.json" if fmt == "json" else "sample-logs.pb"
+        output = default_output_name(scenario, fmt)
     return fmt, output
+
+
+def write_output(
+    proto_bytes: bytes, req_count: int, fmt: str, output: str, compact: bool
+) -> None:
+    if fmt == "json":
+        out_bytes, res_count, log_count = proto_to_json(proto_bytes, compact)
+        summary = (
+            f"{log_count} log records ({res_count} resources, "
+            f"{req_count} HTTP requests, {len(out_bytes)} bytes)"
+        )
+    else:
+        out_bytes = proto_bytes
+        summary = f"{len(out_bytes)} bytes ({req_count} HTTP requests)"
+
+    if output == "-":
+        sys.stdout.buffer.write(out_bytes)
+        dest = "stdout"
+    else:
+        out_path = Path(output)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(out_bytes)
+        dest = str(out_path)
+
+    print(f"Wrote {summary} as {fmt} to {dest}", file=sys.stderr)
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Capture a small, varied batch of OTLP LogsData from telemetrygen."
+    )
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument(
+        "--scenario",
+        choices=("base", *DEMO_ADDITIONS.keys()),
+        default=None,
+        help="Dataset scenario to generate (default: base).",
+    )
+    mode_group.add_argument(
+        "--all",
+        action="store_true",
+        help="Generate base and all demo datasets in one run, reusing the captured base logs.",
     )
     parser.add_argument(
         "-f",
@@ -407,7 +529,15 @@ def main(argv: list[str] | None = None) -> int:
         "-o",
         "--output",
         default=None,
-        help="Output file path, or '-' for stdout (defaults to sample-logs.json or sample-logs.pb).",
+        help=(
+            "Output file path, or '-' for stdout "
+            "(defaults to sample-logs.{json,pb} for base or <scenario>-raw-logs.{json,pb} for demos)."
+        ),
+    )
+    parser.add_argument(
+        "--output-dir",
+        default=None,
+        help="Directory for generated files when --all is set (default: current directory).",
     )
     parser.add_argument(
         "--port",
@@ -427,34 +557,46 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    fmt, output = resolve_format_and_output(args.format, args.output)
+    if args.all and args.output is not None:
+        parser.error("--output cannot be used with --all; use --output-dir instead")
+    if not args.all and args.output_dir is not None:
+        parser.error("--output-dir can only be used with --all")
 
     try:
         telemetrygen_bin = find_telemetrygen(args.telemetrygen)
-        proto_bytes, req_count = capture_logs(telemetrygen_bin, args.port)
-        if fmt == "json":
-            out_bytes, res_count, log_count = proto_to_json(proto_bytes, args.compact)
-            summary = (
-                f"{log_count} log records ({res_count} resources, "
-                f"{req_count} HTTP requests, {len(out_bytes)} bytes)"
+        if args.all:
+            fmt = args.format or "json"
+            out_dir = Path(args.output_dir or ".")
+            base_proto, base_reqs = capture_logs(telemetrygen_bin, args.port, BASE_BATCHES)
+            write_output(
+                base_proto,
+                base_reqs,
+                fmt,
+                str(out_dir / default_output_name("base", fmt)),
+                args.compact,
             )
+            for demo_name, extra_batches in DEMO_ADDITIONS.items():
+                extra_proto, extra_reqs = capture_logs(
+                    telemetrygen_bin, args.port, extra_batches
+                )
+                write_output(
+                    base_proto + extra_proto,
+                    base_reqs + extra_reqs,
+                    fmt,
+                    str(out_dir / default_output_name(demo_name, fmt)),
+                    args.compact,
+                )
         else:
-            out_bytes = proto_bytes
-            summary = f"{len(out_bytes)} bytes ({req_count} HTTP requests)"
-
-        if output == "-":
-            sys.stdout.buffer.write(out_bytes)
-            dest = "stdout"
-        else:
-            out_path = Path(output)
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-            out_path.write_bytes(out_bytes)
-            dest = str(out_path)
+            scenario = args.scenario or "base"
+            fmt, output = resolve_format_and_output(args.format, args.output, scenario)
+            proto_bytes, req_count = capture_logs(
+                telemetrygen_bin, args.port, scenario_batches(scenario)
+            )
+            write_output(proto_bytes, req_count, fmt, output, args.compact)
     except RuntimeError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
-    print(f"Wrote {summary} as {fmt} to {dest}", file=sys.stderr)
     return 0
 
 

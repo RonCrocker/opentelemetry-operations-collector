@@ -16,7 +16,7 @@
           "scope": {},
           "logRecords": [
             {
-              "timeUnixNano": "1796864063723205753",
+              "timeUnixNano": "1797029485355571562",
               "severityNumber": 5,
               "severityText": "DEBUG",
               "body": {
@@ -45,7 +45,7 @@
               "droppedAttributesCount": 1
             },
             {
-              "timeUnixNano": "1796864063723249244",
+              "timeUnixNano": "1797029485355611190",
               "severityNumber": 5,
               "severityText": "DEBUG",
               "body": {
@@ -74,7 +74,7 @@
               "droppedAttributesCount": 1
             },
             {
-              "timeUnixNano": "1796864064723385577",
+              "timeUnixNano": "1797029486356313040",
               "severityNumber": 5,
               "severityText": "DEBUG",
               "body": {
@@ -123,7 +123,7 @@
           "scope": {},
           "logRecords": [
             {
-              "timeUnixNano": "1796864065736109786",
+              "timeUnixNano": "1797029487369591188",
               "severityNumber": 5,
               "severityText": "DEBUG",
               "body": {
@@ -152,7 +152,7 @@
               "droppedAttributesCount": 1
             },
             {
-              "timeUnixNano": "1796864065736137832",
+              "timeUnixNano": "1797029487369628010",
               "severityNumber": 5,
               "severityText": "DEBUG",
               "body": {
@@ -201,7 +201,7 @@
           "scope": {},
           "logRecords": [
             {
-              "timeUnixNano": "1796864066747812639",
+              "timeUnixNano": "1797029488386272829",
               "severityNumber": 9,
               "severityText": "INFO",
               "body": {
@@ -215,18 +215,6 @@
                   }
                 },
                 {
-                  "key": "env",
-                  "value": {
-                    "stringValue": "staging"
-                  }
-                },
-                {
-                  "key": "old_key",
-                  "value": {
-                    "stringValue": "legacy-value"
-                  }
-                },
-                {
                   "key": "user.email",
                   "value": {
                     "stringValue": "alice@example.com"
@@ -236,13 +224,25 @@
                   "key": "debug_hint",
                   "value": {
                     "stringValue": "remove-me"
+                  }
+                },
+                {
+                  "key": "env",
+                  "value": {
+                    "stringValue": "staging"
+                  }
+                },
+                {
+                  "key": "old_key",
+                  "value": {
+                    "stringValue": "legacy-value"
                   }
                 }
               ],
               "droppedAttributesCount": 1
             },
             {
-              "timeUnixNano": "1796864066747841135",
+              "timeUnixNano": "1797029488386305239",
               "severityNumber": 9,
               "severityText": "INFO",
               "body": {
@@ -256,18 +256,6 @@
                   }
                 },
                 {
-                  "key": "env",
-                  "value": {
-                    "stringValue": "staging"
-                  }
-                },
-                {
-                  "key": "old_key",
-                  "value": {
-                    "stringValue": "legacy-value"
-                  }
-                },
-                {
                   "key": "user.email",
                   "value": {
                     "stringValue": "alice@example.com"
@@ -277,13 +265,25 @@
                   "key": "debug_hint",
                   "value": {
                     "stringValue": "remove-me"
+                  }
+                },
+                {
+                  "key": "env",
+                  "value": {
+                    "stringValue": "staging"
+                  }
+                },
+                {
+                  "key": "old_key",
+                  "value": {
+                    "stringValue": "legacy-value"
                   }
                 }
               ],
               "droppedAttributesCount": 1
             },
             {
-              "timeUnixNano": "1796864067748310023",
+              "timeUnixNano": "1797029489386567999",
               "severityNumber": 9,
               "severityText": "INFO",
               "body": {
@@ -297,18 +297,6 @@
                   }
                 },
                 {
-                  "key": "env",
-                  "value": {
-                    "stringValue": "staging"
-                  }
-                },
-                {
-                  "key": "old_key",
-                  "value": {
-                    "stringValue": "legacy-value"
-                  }
-                },
-                {
                   "key": "user.email",
                   "value": {
                     "stringValue": "alice@example.com"
@@ -318,13 +306,25 @@
                   "key": "debug_hint",
                   "value": {
                     "stringValue": "remove-me"
+                  }
+                },
+                {
+                  "key": "env",
+                  "value": {
+                    "stringValue": "staging"
+                  }
+                },
+                {
+                  "key": "old_key",
+                  "value": {
+                    "stringValue": "legacy-value"
                   }
                 }
               ],
               "droppedAttributesCount": 1
             },
             {
-              "timeUnixNano": "1796864068748473350",
+              "timeUnixNano": "1797029490386773744",
               "severityNumber": 9,
               "severityText": "INFO",
               "body": {
@@ -338,18 +338,6 @@
                   }
                 },
                 {
-                  "key": "env",
-                  "value": {
-                    "stringValue": "staging"
-                  }
-                },
-                {
-                  "key": "old_key",
-                  "value": {
-                    "stringValue": "legacy-value"
-                  }
-                },
-                {
                   "key": "user.email",
                   "value": {
                     "stringValue": "alice@example.com"
@@ -359,6 +347,18 @@
                   "key": "debug_hint",
                   "value": {
                     "stringValue": "remove-me"
+                  }
+                },
+                {
+                  "key": "env",
+                  "value": {
+                    "stringValue": "staging"
+                  }
+                },
+                {
+                  "key": "old_key",
+                  "value": {
+                    "stringValue": "legacy-value"
                   }
                 }
               ],
@@ -385,7 +385,7 @@
           "scope": {},
           "logRecords": [
             {
-              "timeUnixNano": "1796864069761245085",
+              "timeUnixNano": "1797029491400200910",
               "severityNumber": 17,
               "severityText": "ERROR",
               "body": {
@@ -396,6 +396,12 @@
                   "key": "app",
                   "value": {
                     "stringValue": "server"
+                  }
+                },
+                {
+                  "key": "env",
+                  "value": {
+                    "stringValue": "prod"
                   }
                 },
                 {
@@ -414,7 +420,7 @@
               "droppedAttributesCount": 1
             },
             {
-              "timeUnixNano": "1796864069761273972",
+              "timeUnixNano": "1797029491400231890",
               "severityNumber": 17,
               "severityText": "ERROR",
               "body": {
@@ -425,6 +431,12 @@
                   "key": "app",
                   "value": {
                     "stringValue": "server"
+                  }
+                },
+                {
+                  "key": "env",
+                  "value": {
+                    "stringValue": "prod"
                   }
                 },
                 {
@@ -443,7 +455,7 @@
               "droppedAttributesCount": 1
             },
             {
-              "timeUnixNano": "1796864070761568003",
+              "timeUnixNano": "1797029492400364996",
               "severityNumber": 17,
               "severityText": "ERROR",
               "body": {
@@ -454,6 +466,12 @@
                   "key": "app",
                   "value": {
                     "stringValue": "server"
+                  }
+                },
+                {
+                  "key": "env",
+                  "value": {
+                    "stringValue": "prod"
                   }
                 },
                 {

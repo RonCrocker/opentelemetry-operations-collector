@@ -48,7 +48,8 @@ cat sample-logs.json | go run ./cmd/policypreview --logs - --policies sample-pol
 Ready-to-run inputs and example outputs live in [`../sample_data`](../sample_data):
 
 - [`sample-logs.json`](../sample_data/sample-logs.json) — 12 OTLP log records across 4 services (`background-worker`, `checkout`, `frontend`, `payments`).
-- [`sample-policies.json`](../sample_data/sample-policies.json) — 3 core policies covering `ACTION_DROP` with container pruning, `ACTION_KEEP` override, and a 4-stage `LogTransformPolicy` with applied and skipped steps.
+- [`demo1-raw-logs.json`](../sample_data/demo1-raw-logs.json) — 22 OTLP log records starting with `sample-logs.json` plus additional `DEBUG` logs across all 4 services (including separate `prod` and `staging` `background-worker` batches) for diagnosing a production `background-worker` issue.
+- [`sample-policies.json`](../sample_data/sample-policies.json) — 3 core policies covering `ACTION_DROP` (on production `DEBUG` logs) with container pruning, `ACTION_KEEP` override, and a 4-stage `LogTransformPolicy` with applied and skipped steps.
 - [`sample-policies-advanced.json`](../sample_data/sample-policies-advanced.json) — self-contained superset adding multi-policy `policy_id` ordering, a Filter Pass 2 drop, additional conflict/type-mismatch reasons, and fail-open `policy_errors`.
 - [`sample-policies-errors.json`](../sample_data/sample-policies-errors.json) — focused fail-open `policy_errors` example mixing a valid log filter, a valid metric filter (ignored for logs), an unimplemented `TraceTransformPolicy`, an invalid `LogTransformPolicy`, and an unrecognized `@type` URL.
 - [`out-logs.json`](../sample_data/out-logs.json) and [`out-audit.json`](../sample_data/out-audit.json) — generated outputs from running `sample-policies.json` against `sample-logs.json`.
@@ -92,12 +93,16 @@ In `out-audit-errors.json`:
 - `02-valid-metric-filter` is a valid implemented policy for another signal, so it is quietly ignored and does **not** appear in `policy_errors`.
 - `policy_errors` lists `03-unimplemented-trace-transform` (`"error_type": "policy_type_not_found"`), `04-invalid-empty-regex` (`"error_type": "policy_failed_validation"`, `"class": "transformation"`), and `05-unknown-future-policy` (`"error_type": "policy_type_not_found"`). *(Note: unlike `policypreview`'s fail-open evaluation, a live Collector receiving this revision over xDS would NACK the entire revision whenever `policy_errors` is non-empty.)*
 
-To regenerate the sample logs (requires `telemetrygen`):
+To regenerate the sample and demo logs (requires `telemetrygen`):
 
 ```bash
 ./cmd/sample_data/generate_sample_logs.py --format json --output ./cmd/sample_data/sample-logs.json
 # Or as binary Protobuf:
 ./cmd/sample_data/generate_sample_logs.py --format protobuf --output ./cmd/sample_data/sample-logs.pb
+# Generate a specific demo dataset (starts with the base sample logs):
+./cmd/sample_data/generate_sample_logs.py --scenario demo1 --format json --output ./cmd/sample_data/demo1-raw-logs.json
+# Or generate base and all demo datasets in one run (sharing the captured base logs):
+./cmd/sample_data/generate_sample_logs.py --all --format json --output-dir ./cmd/sample_data
 ```
 
 ### Installing `telemetrygen`
