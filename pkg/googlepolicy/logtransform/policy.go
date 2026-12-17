@@ -76,7 +76,7 @@ var (
 
 type compiledAction struct {
 	target string
-	fn     func(ctx googlepolicy.LogContext) (applied bool, reason string)
+	fn     func(ctx googlepolicy.LogContext, observe bool) (applied bool, reason string)
 }
 
 // Policy represents a compiled, validated LogTransformPolicy ready for hot-loop evaluation.
@@ -250,13 +250,14 @@ func (p *Policy) TransformLogStageObserved(stage googlepolicy.TransformStage, ct
 	default:
 		return googlepolicy.TransformNoMatch
 	}
+	observe := onStep != nil
 	var modified bool
 	for _, op := range ops {
-		applied, reason := op.fn(ctx)
+		applied, reason := op.fn(ctx, observe)
 		if applied {
 			modified = true
 		}
-		if onStep != nil {
+		if observe {
 			onStep(googlepolicy.TransformStepResult{
 				Target:  op.target,
 				Applied: applied,
@@ -345,11 +346,14 @@ func compileAdd(a *policyv1.LogAddition) (*compiledAction, error) {
 		}
 		return &compiledAction{
 			target: targetStr,
-			fn: func(ctx googlepolicy.LogContext) (bool, string) {
+			fn: func(ctx googlepolicy.LogContext, observe bool) (bool, string) {
 				if ctx.Record == (plog.LogRecord{}) {
 					return false, "missing_record"
 				}
 				attrs := ctx.Record.Attributes()
+				if !observe {
+					return setAttr(attrs), ""
+				}
 				existed := matcher.PathExists(attrs, steps)
 				if !setAttr(attrs) {
 					if !upsert && existed {
@@ -378,7 +382,7 @@ func compileAdd(a *policyv1.LogAddition) (*compiledAction, error) {
 		}
 		return &compiledAction{
 			target: targetStr,
-			fn: func(ctx googlepolicy.LogContext) (bool, string) {
+			fn: func(ctx googlepolicy.LogContext, observe bool) (bool, string) {
 				if ctx.Record == (plog.LogRecord{}) {
 					return false, "missing_record"
 				}
@@ -389,6 +393,9 @@ func compileAdd(a *policyv1.LogAddition) (*compiledAction, error) {
 					return false, "body_not_a_map"
 				}
 				m := body.Map()
+				if !observe {
+					return setBodyField(m), ""
+				}
 				existed := matcher.PathExists(m, steps)
 				if !setBodyField(m) {
 					if !upsert && existed {
@@ -423,7 +430,7 @@ func compileRecordFieldAdd(targetStr string, field policyv1.LogRecordField, val 
 		}
 		return &compiledAction{
 			target: targetStr,
-			fn: func(ctx googlepolicy.LogContext) (bool, string) {
+			fn: func(ctx googlepolicy.LogContext, _ bool) (bool, string) {
 				if ctx.Record == (plog.LogRecord{}) {
 					return false, "missing_record"
 				}
@@ -447,7 +454,7 @@ func compileRecordFieldAdd(targetStr string, field policyv1.LogRecordField, val 
 		}
 		return &compiledAction{
 			target: targetStr,
-			fn: func(ctx googlepolicy.LogContext) (bool, string) {
+			fn: func(ctx googlepolicy.LogContext, _ bool) (bool, string) {
 				if ctx.Record == (plog.LogRecord{}) {
 					return false, "missing_record"
 				}
@@ -470,7 +477,7 @@ func compileRecordFieldAdd(targetStr string, field policyv1.LogRecordField, val 
 		}
 		return &compiledAction{
 			target: targetStr,
-			fn: func(ctx googlepolicy.LogContext) (bool, string) {
+			fn: func(ctx googlepolicy.LogContext, _ bool) (bool, string) {
 				if ctx.Record == (plog.LogRecord{}) {
 					return false, "missing_record"
 				}
@@ -525,7 +532,7 @@ func compileRemove(a *policyv1.LogRemoval) (*compiledAction, error) {
 		}
 		return &compiledAction{
 			target: targetStr,
-			fn: func(ctx googlepolicy.LogContext) (bool, string) {
+			fn: func(ctx googlepolicy.LogContext, _ bool) (bool, string) {
 				if ctx.Record == (plog.LogRecord{}) {
 					return false, "missing_record"
 				}
@@ -546,7 +553,7 @@ func compileRemove(a *policyv1.LogRemoval) (*compiledAction, error) {
 		}
 		return &compiledAction{
 			target: targetStr,
-			fn: func(ctx googlepolicy.LogContext) (bool, string) {
+			fn: func(ctx googlepolicy.LogContext, _ bool) (bool, string) {
 				if ctx.Record == (plog.LogRecord{}) {
 					return false, "missing_record"
 				}
@@ -653,7 +660,7 @@ func compileRename(a *policyv1.LogRenaming) (*compiledAction, error) {
 		if slices.Equal(srcAttrPath.GetSegments(), tgtAttrPath.GetSegments()) {
 			return &compiledAction{
 				target: targetStr,
-				fn: func(_ googlepolicy.LogContext) (bool, string) {
+				fn: func(_ googlepolicy.LogContext, _ bool) (bool, string) {
 					return false, "same_source_and_target"
 				},
 			}, nil
@@ -680,7 +687,7 @@ func compileRename(a *policyv1.LogRenaming) (*compiledAction, error) {
 
 	return &compiledAction{
 		target: targetStr,
-		fn: func(ctx googlepolicy.LogContext) (bool, string) {
+		fn: func(ctx googlepolicy.LogContext, observe bool) (bool, string) {
 			if ctx.Record == (plog.LogRecord{}) {
 				return false, "missing_record"
 			}
@@ -712,6 +719,14 @@ func compileRename(a *policyv1.LogRenaming) (*compiledAction, error) {
 				tgtMap = body.Map()
 			} else {
 				tgtMap = ctx.Record.Attributes()
+			}
+
+			if !observe {
+				if !writeTarget(tgtMap, srcVal) {
+					return false, ""
+				}
+				removeSource(srcMap)
+				return true, ""
 			}
 
 			tgtExisted := matcher.PathExists(tgtMap, tgtSteps)
@@ -823,7 +838,7 @@ func compileRedact(a *policyv1.LogRedaction) (*compiledAction, error) {
 	case isLogAttr:
 		return &compiledAction{
 			target: targetStr,
-			fn: func(ctx googlepolicy.LogContext) (bool, string) {
+			fn: func(ctx googlepolicy.LogContext, _ bool) (bool, string) {
 				if ctx.Record == (plog.LogRecord{}) {
 					return false, "missing_record"
 				}
@@ -838,7 +853,7 @@ func compileRedact(a *policyv1.LogRedaction) (*compiledAction, error) {
 	case isBodyField:
 		return &compiledAction{
 			target: targetStr,
-			fn: func(ctx googlepolicy.LogContext) (bool, string) {
+			fn: func(ctx googlepolicy.LogContext, _ bool) (bool, string) {
 				if ctx.Record == (plog.LogRecord{}) {
 					return false, "missing_record"
 				}
@@ -889,7 +904,7 @@ func compileRecordFieldRedact(targetStr string, field policyv1.LogRecordField, h
 	case policyv1.LogRecordField_LOG_RECORD_FIELD_BODY:
 		return &compiledAction{
 			target: targetStr,
-			fn: func(ctx googlepolicy.LogContext) (bool, string) {
+			fn: func(ctx googlepolicy.LogContext, _ bool) (bool, string) {
 				if ctx.Record == (plog.LogRecord{}) {
 					return false, "missing_record"
 				}
@@ -904,7 +919,7 @@ func compileRecordFieldRedact(targetStr string, field policyv1.LogRecordField, h
 	case policyv1.LogRecordField_LOG_RECORD_FIELD_SEVERITY_TEXT:
 		return &compiledAction{
 			target: targetStr,
-			fn: func(ctx googlepolicy.LogContext) (bool, string) {
+			fn: func(ctx googlepolicy.LogContext, _ bool) (bool, string) {
 				if ctx.Record == (plog.LogRecord{}) {
 					return false, "missing_record"
 				}
