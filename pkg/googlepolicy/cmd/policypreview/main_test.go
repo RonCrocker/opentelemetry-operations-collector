@@ -18,10 +18,12 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	policyv1 "github.com/GoogleCloudPlatform/opentelemetry-operations-collector/gen/go/policy/v1"
@@ -147,4 +149,62 @@ func TestHandlePreviewHTTP_JSONAndProtobuf(t *testing.T) {
 	v, ok := outLogs.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0).Attributes().Get("env")
 	require.True(t, ok)
 	assert.Equal(t, "prod", v.Str())
+}
+
+type repeatByteReader byte
+
+func (b repeatByteReader) Read(p []byte) (int, error) {
+	for i := range p {
+		p[i] = byte(b)
+	}
+	return len(p), nil
+}
+
+func TestNewHTTPServer_Timeouts(t *testing.T) {
+	srv := newHTTPServer("127.0.0.1:8080")
+	assert.Equal(t, "127.0.0.1:8080", srv.Addr)
+	require.NotNil(t, srv.Handler)
+	assert.Equal(t, defaultReadHeaderTimeout, srv.ReadHeaderTimeout)
+	assert.Equal(t, defaultReadTimeout, srv.ReadTimeout)
+	assert.Equal(t, defaultWriteTimeout, srv.WriteTimeout)
+	assert.Equal(t, defaultIdleTimeout, srv.IdleTimeout)
+}
+
+func TestHandlePreviewHTTP_BodySizeLimit(t *testing.T) {
+	logsJSON, tcJSON, _, _ := buildSampleInputs(t)
+	reqBody, err := json.Marshal(map[string]json.RawMessage{
+		"logs":     logsJSON,
+		"policies": tcJSON,
+	})
+	require.NoError(t, err)
+
+	// Exact limit succeeds.
+	exactHandler := newPreviewHandler(int64(len(reqBody)))
+	rec := httptest.NewRecorder()
+	exactHandler(rec, httptest.NewRequest(http.MethodPost, "/preview", bytes.NewReader(reqBody)))
+	assert.Equal(t, http.StatusOK, rec.Code)
+
+	// One byte over the limit fails with 413 Request Entity Too Large.
+	overHandler := newPreviewHandler(int64(len(reqBody)) - 1)
+	rec = httptest.NewRecorder()
+	overHandler(rec, httptest.NewRequest(http.MethodPost, "/preview", bytes.NewReader(reqBody)))
+	assert.Equal(t, http.StatusRequestEntityTooLarge, rec.Code)
+	assert.Contains(t, rec.Body.String(), "exceeds limit")
+
+	// Malformed JSON within the limit still returns 400 Bad Request.
+	rec = httptest.NewRecorder()
+	exactHandler(rec, httptest.NewRequest(http.MethodPost, "/preview", strings.NewReader("{bad")))
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+}
+
+func TestHandlePreviewHTTP_DefaultBodySizeLimit(t *testing.T) {
+	srv := newHTTPServer(":0")
+	oversized := io.MultiReader(
+		strings.NewReader(`{"logs":"`),
+		io.LimitReader(repeatByteReader('a'), defaultMaxRequestBodyBytes),
+		strings.NewReader(`","policies":{}}`),
+	)
+	rec := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/preview", oversized))
+	assert.Equal(t, http.StatusRequestEntityTooLarge, rec.Code)
 }

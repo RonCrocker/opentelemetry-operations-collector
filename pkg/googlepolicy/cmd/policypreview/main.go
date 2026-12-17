@@ -26,8 +26,17 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"time"
 
 	"github.com/GoogleCloudPlatform/opentelemetry-operations-collector/pkg/googlepolicy/preview"
+)
+
+const (
+	defaultMaxRequestBodyBytes int64 = 10 << 20 // 10 MiB
+	defaultReadHeaderTimeout         = 5 * time.Second
+	defaultReadTimeout               = 15 * time.Second
+	defaultWriteTimeout              = 30 * time.Second
+	defaultIdleTimeout               = 60 * time.Second
 )
 
 type cliConfig struct {
@@ -50,10 +59,9 @@ func main() {
 	flag.Parse()
 
 	if cfg.listenAddr != "" {
-		mux := http.NewServeMux()
-		mux.HandleFunc("/preview", handlePreviewHTTP)
+		srv := newHTTPServer(cfg.listenAddr)
 		fmt.Fprintf(os.Stderr, "policypreview listening on %s\n", cfg.listenAddr)
-		if err := http.ListenAndServe(cfg.listenAddr, mux); err != nil {
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			fmt.Fprintf(os.Stderr, "http server error: %v\n", err)
 			os.Exit(1)
 		}
@@ -144,53 +152,78 @@ type httpPreviewResponse struct {
 	Audit *preview.AuditTrail `json:"audit"`
 }
 
+func newHTTPServer(addr string) *http.Server {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/preview", newPreviewHandler(defaultMaxRequestBodyBytes))
+	return &http.Server{
+		Addr:              addr,
+		Handler:           mux,
+		ReadHeaderTimeout: defaultReadHeaderTimeout,
+		ReadTimeout:       defaultReadTimeout,
+		WriteTimeout:      defaultWriteTimeout,
+		IdleTimeout:       defaultIdleTimeout,
+	}
+}
+
 func handlePreviewHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
+	newPreviewHandler(defaultMaxRequestBodyBytes)(w, r)
+}
 
-	var req httpPreviewRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, fmt.Sprintf("invalid request body: %v", err), http.StatusBadRequest)
-		return
-	}
-
-	logsBytes, logsIsJSON, err := decodePayload(req.Logs)
-	if err != nil {
-		http.Error(w, fmt.Sprintf("invalid logs payload: %v", err), http.StatusBadRequest)
-		return
-	}
-	policyBytes, _, err := decodePayload(req.Policies)
-	if err != nil {
-		http.Error(w, fmt.Sprintf("invalid policies payload: %v", err), http.StatusBadRequest)
-		return
-	}
-
-	outLogs, audit, err := preview.PreviewLogs(logsBytes, policyBytes, preview.FormatAuto)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-
-	var outLogsJSON json.RawMessage
-	if logsIsJSON {
-		outLogsJSON = outLogs
-	} else {
-		encoded, err := json.Marshal(base64.StdEncoding.EncodeToString(outLogs))
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+func newPreviewHandler(maxBodyBytes int64) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		outLogsJSON = encoded
-	}
 
-	w.Header().Set("Content-Type", "application/json")
-	if err := json.NewEncoder(w).Encode(httpPreviewResponse{
-		Logs:  outLogsJSON,
-		Audit: audit,
-	}); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+		var req httpPreviewRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(err, &maxBytesErr) {
+				http.Error(w, fmt.Sprintf("request body exceeds limit of %d bytes", maxBodyBytes), http.StatusRequestEntityTooLarge)
+				return
+			}
+			http.Error(w, fmt.Sprintf("invalid request body: %v", err), http.StatusBadRequest)
+			return
+		}
+
+		logsBytes, logsIsJSON, err := decodePayload(req.Logs)
+		if err != nil {
+			http.Error(w, fmt.Sprintf("invalid logs payload: %v", err), http.StatusBadRequest)
+			return
+		}
+		policyBytes, _, err := decodePayload(req.Policies)
+		if err != nil {
+			http.Error(w, fmt.Sprintf("invalid policies payload: %v", err), http.StatusBadRequest)
+			return
+		}
+
+		outLogs, audit, err := preview.PreviewLogs(logsBytes, policyBytes, preview.FormatAuto)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+
+		var outLogsJSON json.RawMessage
+		if logsIsJSON {
+			outLogsJSON = outLogs
+		} else {
+			encoded, err := json.Marshal(base64.StdEncoding.EncodeToString(outLogs))
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			outLogsJSON = encoded
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(httpPreviewResponse{
+			Logs:  outLogsJSON,
+			Audit: audit,
+		}); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+		}
 	}
 }
 

@@ -143,6 +143,8 @@ curl -s -X POST http://localhost:8080/preview \
 
 The response is a JSON object `{ "logs": ..., "audit": ... }` (with `logs` base64-encoded if the input `logs` payload was Protobuf).
 
+The server enforces a 10 MiB request body limit (returning `413` when exceeded) and HTTP timeouts (`ReadHeaderTimeout` 5s, `ReadTimeout` 15s, `WriteTimeout` 30s, `IdleTimeout` 60s). It does not include authentication or TLS; bind to localhost (e.g. `127.0.0.1:8080`) or place it behind an authenticating reverse proxy before exposing it beyond local demos.
+
 ## AuditTrail Structure
 
 - **Level 0 (`resources[]`):** One entry per input `ResourceLogs`, with `pruned` (`bool`) and `scopes[]`.
