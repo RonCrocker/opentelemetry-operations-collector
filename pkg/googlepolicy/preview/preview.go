@@ -279,82 +279,72 @@ func evalLogWithAudit(
 	filterPolicies []googlepolicy.LogFilterPolicyEvaluator,
 	transformPolicies []googlepolicy.LogTransformPolicyEvaluator,
 ) (*LogPreview, bool) {
-	lp := &LogPreview{}
-
-	if len(filterPolicies) > 0 {
-		res1, dropped1 := evalFiltersWithAudit(ctx, filterPolicies)
-		lp.FilterPass1 = res1
-		if dropped1 {
-			lp.Outcome = "dropped"
-			return lp, true
-		}
+	obs := &logAuditObserver{}
+	dropped, modified := googlepolicy.EvalLog(ctx, filterPolicies, transformPolicies, obs)
+	switch {
+	case dropped:
+		obs.lp.Outcome = "dropped"
+	case modified:
+		obs.lp.Outcome = "transformed"
+	default:
+		obs.lp.Outcome = "kept"
 	}
-
-	var matched []*transformEntry
-	for _, tp := range transformPolicies {
-		if tp.MatchesLog(ctx) {
-			matched = append(matched, &transformEntry{
-				eval: tp,
-				result: &TransformPolicyResult{
-					PolicyID: tp.PolicyName(),
-					Rename:   []googlepolicy.TransformStepResult{},
-					Add:      []googlepolicy.TransformStepResult{},
-					Remove:   []googlepolicy.TransformStepResult{},
-					Redact:   []googlepolicy.TransformStepResult{},
-				},
-			})
-		}
-	}
-
-	var modified bool
-	if len(matched) > 0 {
-		for _, stage := range [...]googlepolicy.TransformStage{
-			googlepolicy.TransformStageRename,
-			googlepolicy.TransformStageAdd,
-			googlepolicy.TransformStageRemove,
-			googlepolicy.TransformStageRedact,
-		} {
-			for _, entry := range matched {
-				var stageModified bool
-				if obs, ok := entry.eval.(googlepolicy.ObservedLogTransformPolicyEvaluator); ok {
-					res := obs.TransformLogStageObserved(stage, ctx, func(step googlepolicy.TransformStepResult) {
-						appendStageStep(entry.result, stage, step)
-					})
-					stageModified = res == googlepolicy.TransformModified
-				} else {
-					stageModified = entry.eval.TransformLogStage(stage, ctx) == googlepolicy.TransformModified
-				}
-				if stageModified {
-					modified = true
-				}
-			}
-		}
-		lp.Transforms = make([]*TransformPolicyResult, len(matched))
-		for i, entry := range matched {
-			lp.Transforms[i] = entry.result
-		}
-	}
-
-	if modified && len(filterPolicies) > 0 {
-		res2, dropped2 := evalFiltersWithAudit(ctx, filterPolicies)
-		lp.FilterPass2 = res2
-		if dropped2 {
-			lp.Outcome = "dropped"
-			return lp, true
-		}
-	}
-
-	if modified {
-		lp.Outcome = "transformed"
-	} else {
-		lp.Outcome = "kept"
-	}
-	return lp, false
+	return &obs.lp, dropped
 }
 
-type transformEntry struct {
-	eval   googlepolicy.LogTransformPolicyEvaluator
-	result *TransformPolicyResult
+type logAuditObserver struct {
+	lp LogPreview
+}
+
+func (o *logAuditObserver) filterResult(pass int) *FilterResult {
+	if pass == 1 {
+		if o.lp.FilterPass1 == nil {
+			o.lp.FilterPass1 = &FilterResult{MatchedPolicies: []MatchedFilterPolicy{}}
+		}
+		return o.lp.FilterPass1
+	}
+	if o.lp.FilterPass2 == nil {
+		o.lp.FilterPass2 = &FilterResult{MatchedPolicies: []MatchedFilterPolicy{}}
+	}
+	return o.lp.FilterPass2
+}
+
+func (o *logAuditObserver) OnFilterMatch(pass int, policyID string, result googlepolicy.FilterResult) {
+	action := "ACTION_DROP"
+	if result == googlepolicy.FilterKeep {
+		action = "ACTION_KEEP"
+	}
+	fr := o.filterResult(pass)
+	fr.MatchedPolicies = append(fr.MatchedPolicies, MatchedFilterPolicy{
+		PolicyID: policyID,
+		Action:   action,
+	})
+}
+
+func (o *logAuditObserver) OnFilterPassDone(pass int, decision googlepolicy.FilterResult) {
+	fr := o.filterResult(pass)
+	switch decision {
+	case googlepolicy.FilterKeep:
+		fr.Decision = "keep"
+	case googlepolicy.FilterDrop:
+		fr.Decision = "drop"
+	default:
+		fr.Decision = "pass_through"
+	}
+}
+
+func (o *logAuditObserver) OnTransformMatch(_ int, policyID string) {
+	o.lp.Transforms = append(o.lp.Transforms, &TransformPolicyResult{
+		PolicyID: policyID,
+		Rename:   []googlepolicy.TransformStepResult{},
+		Add:      []googlepolicy.TransformStepResult{},
+		Remove:   []googlepolicy.TransformStepResult{},
+		Redact:   []googlepolicy.TransformStepResult{},
+	})
+}
+
+func (o *logAuditObserver) OnTransformStep(matchIndex int, stage googlepolicy.TransformStage, step googlepolicy.TransformStepResult) {
+	appendStageStep(o.lp.Transforms[matchIndex], stage, step)
 }
 
 func appendStageStep(res *TransformPolicyResult, stage googlepolicy.TransformStage, step googlepolicy.TransformStepResult) {
@@ -368,39 +358,6 @@ func appendStageStep(res *TransformPolicyResult, stage googlepolicy.TransformSta
 	case googlepolicy.TransformStageRedact:
 		res.Redact = append(res.Redact, step)
 	}
-}
-
-func evalFiltersWithAudit(ctx googlepolicy.LogContext, policies []googlepolicy.LogFilterPolicyEvaluator) (*FilterResult, bool) {
-	res := &FilterResult{
-		Decision:        "pass_through",
-		MatchedPolicies: []MatchedFilterPolicy{},
-	}
-	var hasKeep, hasDrop bool
-	for _, p := range policies {
-		switch p.FilterLog(ctx) {
-		case googlepolicy.FilterKeep:
-			hasKeep = true
-			res.MatchedPolicies = append(res.MatchedPolicies, MatchedFilterPolicy{
-				PolicyID: p.PolicyName(),
-				Action:   "ACTION_KEEP",
-			})
-		case googlepolicy.FilterDrop:
-			hasDrop = true
-			res.MatchedPolicies = append(res.MatchedPolicies, MatchedFilterPolicy{
-				PolicyID: p.PolicyName(),
-				Action:   "ACTION_DROP",
-			})
-		}
-	}
-	if hasKeep {
-		res.Decision = "keep"
-		return res, false
-	}
-	if hasDrop {
-		res.Decision = "drop"
-		return res, true
-	}
-	return res, false
 }
 
 func resolveFormat(data []byte, format Format) Format {

@@ -62,65 +62,6 @@ func (e *Evaluator) TransformLogs(ld plog.Logs) {
 // If any transform policy modified the record, filter policies are re-evaluated
 // (Pass 2) against the post-transform record before egress.
 func (e *Evaluator) EvalLog(ctx LogContext) bool {
-	// Pass 1: Pre-transform filter policies.
-	if e.evalLogFilters(ctx) {
-		return true
-	}
-
-	if len(e.logTransformPolicies) == 0 {
-		return false
-	}
-
-	// Step 1: Pre-transform matcher evaluation across all active transform policies
-	// (sorted by ascending PolicyName() in NewEvaluator) before any stage mutates ctx.
-	var matchedBuf [16]googlepolicy.LogTransformPolicyEvaluator
-	matched := matchedBuf[:0]
-	for _, tp := range e.logTransformPolicies {
-		if tp.MatchesLog(ctx) {
-			matched = append(matched, tp)
-		}
-	}
-	if len(matched) == 0 {
-		return false
-	}
-
-	// Step 2: Execute operations across matching policies in global stage order:
-	// Rename -> Add -> Remove -> Redact, preserving ascending PolicyName() tie-breaking.
-	var modified bool
-	for _, stage := range [...]googlepolicy.TransformStage{
-		googlepolicy.TransformStageRename,
-		googlepolicy.TransformStageAdd,
-		googlepolicy.TransformStageRemove,
-		googlepolicy.TransformStageRedact,
-	} {
-		for _, tp := range matched {
-			if tp.TransformLogStage(stage, ctx) == googlepolicy.TransformModified {
-				modified = true
-			}
-		}
-	}
-
-	// Pass 2: Post-transform filter policies (only re-evaluated if a transform modified the record).
-	if modified && len(e.logFilterPolicies) > 0 {
-		if e.evalLogFilters(ctx) {
-			return true
-		}
-	}
-
-	return false
-}
-
-// evalLogFilters evaluates all active LogFilterPolicies against ctx.
-// Returns true if the record matches at least one ACTION_DROP policy and zero ACTION_KEEP policies.
-func (e *Evaluator) evalLogFilters(ctx LogContext) bool {
-	var hasDrop bool
-	for _, p := range e.logFilterPolicies {
-		switch p.FilterLog(ctx) {
-		case googlepolicy.FilterKeep:
-			return false
-		case googlepolicy.FilterDrop:
-			hasDrop = true
-		}
-	}
-	return hasDrop
+	dropped, _ := googlepolicy.EvalLog(ctx, e.logFilterPolicies, e.logTransformPolicies, nil)
+	return dropped
 }
