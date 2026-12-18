@@ -175,10 +175,11 @@ func TestPolicy_Evaluate(t *testing.T) {
 		receivers, ok := raw["receivers"].(map[string]any)
 		require.True(t, ok, "receivers key must be a map")
 
-		hmCfg, ok := receivers[receiverID.String()].(map[string]any)
-		require.True(t, ok, "hostmetrics/googlecontrolplane receiver must be present")
+		hmCfg, ok := receivers["host_metrics/googlecontrolplane"].(map[string]any)
+		require.True(t, ok, "host_metrics/googlecontrolplane receiver must be present")
 
 		assert.Equal(t, "60s", hmCfg["collection_interval"])
+		assert.Equal(t, "5s", hmCfg["initial_delay"])
 
 		scrapers, ok := hmCfg["scrapers"].(map[string]any)
 		require.True(t, ok, "scrapers key must be a map")
@@ -206,6 +207,7 @@ func TestPolicy_Evaluate(t *testing.T) {
 		receivers := raw["receivers"].(map[string]any)
 		hmCfg := receivers[receiverID.String()].(map[string]any)
 		assert.Equal(t, "15s", hmCfg["collection_interval"])
+		assert.Equal(t, "5s", hmCfg["initial_delay"])
 	})
 }
 

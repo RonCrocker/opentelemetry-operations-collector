@@ -41,6 +41,8 @@ import (
 	_ "github.com/GoogleCloudPlatform/opentelemetry-operations-collector/pkg/googlepolicy/metricfilter"
 	_ "github.com/GoogleCloudPlatform/opentelemetry-operations-collector/pkg/googlepolicy/tracefilter"
 	_ "github.com/GoogleCloudPlatform/opentelemetry-operations-collector/pkg/googlepolicy/tracesampling"
+	_ "github.com/GoogleCloudPlatform/opentelemetry-operations-collector/pkg/googlepolicy/tracetransform"
+	_ "github.com/GoogleCloudPlatform/opentelemetry-operations-collector/pkg/googlepolicy/udplogsource"
 	_ "github.com/GoogleCloudPlatform/opentelemetry-operations-collector/pkg/googlepolicy/windowseventlogsource"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/confmap"
@@ -503,7 +505,7 @@ func (p *provider) evaluatePolicySet(ctx context.Context, collectorID string, fl
 	preProcessTraceIDs := append([]component.ID{googlePolicyID}, destPolicy.PreProcessTraceIDs()...)
 
 	// Configure resource detection and transform for canonical workload pipelines
-	rdType, _ := component.NewType("resourcedetection")
+	rdType, _ := component.NewType("resource_detection")
 	rdID := component.NewIDWithName(rdType, "googlecontrolplane")
 	rdCfg := googlepolicy.WorkloadResourceDetectionProcessorConfig()
 
@@ -629,9 +631,9 @@ func (p *provider) evaluatePolicySet(ctx context.Context, collectorID string, fl
 	}
 
 	// Synthesize canonical shared workload pipelines
-	canonicalLogsPipelineID := pipeline.NewIDWithName(pipeline.SignalLogs, "googlecontrolplane")
-	canonicalMetricsPipelineID := pipeline.NewIDWithName(pipeline.SignalMetrics, "googlecontrolplane")
-	canonicalTracesPipelineID := pipeline.NewIDWithName(pipeline.SignalTraces, "googlecontrolplane")
+	canonicalLogsPipelineID := pipeline.NewIDWithName(pipeline.SignalLogs, googlepolicy.CanonicalPipelineName)
+	canonicalMetricsPipelineID := pipeline.NewIDWithName(pipeline.SignalMetrics, googlepolicy.CanonicalPipelineName)
+	canonicalTracesPipelineID := pipeline.NewIDWithName(pipeline.SignalTraces, googlepolicy.CanonicalPipelineName)
 
 	canonicalLogProcessors := append([]component.ID{rdID, transformID, googlePolicyID}, destPolicy.PreProcessLogIDs()...)
 	canonicalMetricProcessors := append([]component.ID{rdID, transformID, googlePolicyID}, destPolicy.PreProcessMetricIDs()...)
@@ -856,7 +858,7 @@ func (p *provider) consolidateSourcePolicies(ctx context.Context, activePolicySe
 
 // workloadProjectIDStatementFromAccount stamps gcp.project_id on workload
 // telemetry from the cloud.account.id that the gcp resource detector reports.
-const workloadProjectIDStatementFromAccount = `set(attributes["gcp.project_id"], attributes["cloud.account.id"]) where attributes["gcp.project_id"] == nil and attributes["cloud.account.id"] != nil`
+const workloadProjectIDStatementFromAccount = `set(resource.attributes["gcp.project_id"], resource.attributes["cloud.account.id"]) where resource.attributes["gcp.project_id"] == nil and resource.attributes["cloud.account.id"] != nil`
 
 // stringFromContext returns the string stored in ctx under key, or "".
 // evaluateActivePolicySet stores the resolved PROJECT_ID (alphanumeric project
@@ -904,7 +906,7 @@ func workloadResourceStatements(projectID, region string) []string {
 	statements := []string{workloadProjectIDStatementFromAccount}
 	if projectID != "" {
 		statements = append(statements, fmt.Sprintf(
-			`set(attributes["gcp.project_id"], %s) where attributes["gcp.project_id"] == nil`,
+			`set(resource.attributes["gcp.project_id"], %s) where resource.attributes["gcp.project_id"] == nil`,
 			strconv.Quote(projectID),
 		))
 	}

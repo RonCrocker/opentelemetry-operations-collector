@@ -18,6 +18,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/GoogleCloudPlatform/opentelemetry-operations-collector/pkg/googlepolicy"
@@ -288,7 +292,7 @@ func (p *SelfMetricsPolicy) Evaluate(ctx context.Context) (*confmap.Conf, error)
 		}
 	}
 
-	rdType, _ := component.NewType("resourcedetection")
+	rdType, _ := component.NewType("resource_detection")
 	rdID := component.NewIDWithName(rdType, p.Name)
 	rdCfg := googlepolicy.SelfResourceDetectionProcessorConfig()
 
@@ -302,7 +306,7 @@ func (p *SelfMetricsPolicy) Evaluate(ctx context.Context) (*confmap.Conf, error)
 	// service::telemetry::resource, where it would already be present when
 	// resourcedetection runs and would shadow the host's detected region.
 	resourceStatements := []string{
-		`set(attributes["gcp.project_id"], attributes["cloud.account.id"]) where attributes["gcp.project_id"] == nil and attributes["cloud.account.id"] != nil`,
+		`set(resource.attributes["gcp.project_id"], resource.attributes["cloud.account.id"]) where resource.attributes["gcp.project_id"] == nil and resource.attributes["cloud.account.id"] != nil`,
 	}
 	if region, _ := ctx.Value(contextKeyRegion).(string); region != "" {
 		resourceStatements = append(resourceStatements, googlepolicy.CloudRegionFallbackStatement(region))
@@ -346,17 +350,25 @@ func (p *SelfMetricsPolicy) Evaluate(ctx context.Context) (*confmap.Conf, error)
 			{
 				"context": "datapoint",
 				"statements": []string{
-					`set(attributes["gcp.fleet_id"], resource.attributes["gcp.fleet_id"]) where resource.attributes["gcp.fleet_id"] != nil`,
-					`set(attributes["service.instance.id"], resource.attributes["service.instance.id"]) where resource.attributes["service.instance.id"] != nil`,
-					`set(attributes["service.version"], resource.attributes["service.version"]) where resource.attributes["service.version"] != nil`,
+					`set(datapoint.attributes["gcp.fleet_id"], resource.attributes["gcp.fleet_id"]) where resource.attributes["gcp.fleet_id"] != nil`,
+					`set(datapoint.attributes["service.instance.id"], resource.attributes["service.instance.id"]) where resource.attributes["service.instance.id"] != nil`,
+					`set(datapoint.attributes["service.version"], resource.attributes["service.version"]) where resource.attributes["service.version"] != nil`,
 				},
 			},
 		},
 	}
 
+	filterType, _ := component.NewType("filter")
+	filterID := component.NewIDWithName(filterType, p.Name)
+	filterCfg := map[string]any{
+		"error_mode":        "ignore",
+		"metric_conditions": []string{selfMetricsAllowlistCondition()},
+	}
+
 	conf.Processors = map[component.ID]component.Config{
 		rdID:        component.Config(rdCfg),
 		transformID: component.Config(transformCfg),
+		filterID:    component.Config(filterCfg),
 	}
 
 	cm := confmap.New()
@@ -388,13 +400,19 @@ func (p *SelfMetricsPolicy) createPipeline(signal pipeline.Signal, preExportProc
 		receiverID = selfTelemetryReceiverID(p.Name, signal)
 	}
 
-	rdType, _ := component.NewType("resourcedetection")
+	rdType, _ := component.NewType("resource_detection")
 	rdID := component.NewIDWithName(rdType, p.Name)
 
 	transformType, _ := component.NewType("transform")
 	transformID := component.NewIDWithName(transformType, p.Name)
 
-	processors := append([]component.ID{rdID, transformID}, preExportProcessors...)
+	processors := []component.ID{rdID, transformID}
+	if signal == pipeline.SignalMetrics {
+		filterType, _ := component.NewType("filter")
+		filterID := component.NewIDWithName(filterType, p.Name)
+		processors = append(processors, filterID)
+	}
+	processors = append(processors, preExportProcessors...)
 
 	pipeID := pipeline.NewIDWithName(signal, p.Name)
 	conf := &otelcol.Config{
@@ -457,4 +475,76 @@ const selfLogsCollectionInterval = 5 * time.Second
 func selfTelemetryReceiverID(policyName string, signal pipeline.Signal) component.ID {
 	selfTelemetryType, _ := component.NewType("selftelemetry")
 	return component.NewIDWithName(selfTelemetryType, policyName+"_"+signal.String())
+}
+
+// allowedSelfMetricNames is the curated allowlist of collector
+// self-observability metrics permitted through the built-in self-metrics
+// pipeline. Every other metric produced by the collector SDK or components
+// (such as per-processor item counters, in-flight request gauges, and Go
+// runtime stats) is dropped before export.
+var allowedSelfMetricNames = []string{
+	// Collector process health
+	"otelcol_process_cpu_seconds",
+	"otelcol_process_memory_rss",
+	"otelcol_process_uptime",
+
+	// Receiver boundary efficacy
+	"otelcol_receiver_accepted_log_records",
+	"otelcol_receiver_accepted_metric_points",
+	"otelcol_receiver_accepted_spans",
+	"otelcol_receiver_failed_log_records",
+	"otelcol_receiver_failed_metric_points",
+	"otelcol_receiver_failed_spans",
+	"otelcol_receiver_refused_log_records",
+	"otelcol_receiver_refused_metric_points",
+	"otelcol_receiver_refused_spans",
+
+	// Exporter boundary efficacy
+	"otelcol_exporter_send_failed_log_records",
+	"otelcol_exporter_send_failed_metric_points",
+	"otelcol_exporter_send_failed_spans",
+	"otelcol_exporter_sent_log_records",
+	"otelcol_exporter_sent_metric_points",
+	"otelcol_exporter_sent_spans",
+
+	// Exporter queue saturation and drop visibility
+	"otelcol_exporter_enqueue_failed_log_records",
+	"otelcol_exporter_enqueue_failed_metric_points",
+	"otelcol_exporter_enqueue_failed_spans",
+	"otelcol_exporter_queue_capacity",
+	"otelcol_exporter_queue_size",
+
+	// Queue batch processor saturation and drop visibility
+	"otelcol_processor_queuebatch_enqueue_failed_items",
+	"otelcol_processor_queuebatch_queue_capacity",
+	"otelcol_processor_queuebatch_queue_size",
+
+	// Active control-plane policy set status
+	"gcp.policy.set.active",
+
+	// xDS control-plane client health (gRFC A78)
+	"grpc.xds_client.connected",
+	"grpc.xds_client.resource_updates_invalid",
+	"grpc.xds_client.resource_updates_valid",
+	"grpc.xds_client.resources",
+	"grpc.xds_client.server_failure",
+}
+
+// AllowedSelfMetricNames returns a copy of the curated self-observability
+// metric allowlist permitted through the built-in self-metrics pipeline.
+func AllowedSelfMetricNames() []string {
+	return slices.Clone(allowedSelfMetricNames)
+}
+
+// selfMetricsAllowlistCondition returns the OTTL metric filter condition that
+// drops every metric whose name is not in allowedSelfMetricNames.
+func selfMetricsAllowlistCondition() string {
+	escaped := make([]string, len(allowedSelfMetricNames))
+	for i, name := range allowedSelfMetricNames {
+		escaped[i] = regexp.QuoteMeta(name)
+	}
+	// Use \A...\z rather than ^...$ so the condition contains no literal "$",
+	// avoiding confmap dollar-sign escaping while matching the full metric name.
+	pattern := `\A(?:` + strings.Join(escaped, "|") + `)\z`
+	return fmt.Sprintf("not IsMatch(metric.name, %s)", strconv.Quote(pattern))
 }

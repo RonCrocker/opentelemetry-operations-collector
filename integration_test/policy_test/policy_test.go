@@ -33,6 +33,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -40,19 +41,28 @@ import (
 	"github.com/GoogleCloudPlatform/opentelemetry-operations-collector/components/google-built-opentelemetry-collector/extension/googlecontrolplaneextension"
 	"github.com/GoogleCloudPlatform/opentelemetry-operations-collector/components/google-built-opentelemetry-collector/processor/googlepolicyprocessor"
 	"github.com/GoogleCloudPlatform/opentelemetry-operations-collector/components/google-built-opentelemetry-collector/provider/googlecontrolplaneprovider"
+	"github.com/GoogleCloudPlatform/opentelemetry-operations-collector/components/google-built-opentelemetry-collector/provider/googlecontrolplaneprovider/policies/selfmetrics"
 	policyv1 "github.com/GoogleCloudPlatform/opentelemetry-operations-collector/gen/go/policy/v1"
 	xdsv1 "github.com/GoogleCloudPlatform/opentelemetry-operations-collector/gen/go/xds/v1"
 	"github.com/GoogleCloudPlatform/opentelemetry-operations-collector/pkg/googlepolicy"
 	_ "github.com/GoogleCloudPlatform/opentelemetry-operations-collector/pkg/googlepolicy/filelogsource"
+	_ "github.com/GoogleCloudPlatform/opentelemetry-operations-collector/pkg/googlepolicy/udplogsource"
 	discoveryv3 "github.com/envoyproxy/go-control-plane/envoy/service/discovery/v3"
 	"github.com/google/go-cmp/cmp"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/processor/filterprocessor"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/processor/groupbyattrsprocessor"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/processor/transformprocessor"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/filelogreceiver"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/iisreceiver"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/journaldreceiver"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/udplogreceiver"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/confmap"
 	"go.opentelemetry.io/collector/confmap/provider/envprovider"
 	"go.opentelemetry.io/collector/confmap/provider/fileprovider"
 	"go.opentelemetry.io/collector/confmap/provider/yamlprovider"
+	"go.opentelemetry.io/collector/connector"
+	"go.opentelemetry.io/collector/connector/forwardconnector"
 	"go.opentelemetry.io/collector/consumer"
 	"go.opentelemetry.io/collector/exporter"
 	"go.opentelemetry.io/collector/exporter/nopexporter"
@@ -517,6 +527,15 @@ type stubLogsProcessor struct {
 	consumer.Logs
 }
 
+type interceptLogsProcessor struct {
+	processor.Logs
+	consume func(context.Context, plog.Logs) error
+}
+
+func (p *interceptLogsProcessor) ConsumeLogs(ctx context.Context, ld plog.Logs) error {
+	return p.consume(ctx, ld)
+}
+
 type envDetectorAttributesConfig struct {
 	Included []string `mapstructure:"included"`
 	Excluded []string `mapstructure:"excluded"`
@@ -623,7 +642,7 @@ func (p *resourceDetectionLogsProcessor) ConsumeLogs(ctx context.Context, ld plo
 
 func newResourceDetectionProcessorFactory() processor.Factory {
 	return processor.NewFactory(
-		component.MustNewType("resourcedetection"),
+		component.MustNewType("resource_detection"),
 		func() component.Config { return &resourceDetectionConfig{} },
 		processor.WithTraces(func(_ context.Context, _ processor.Settings, cfg component.Config, next consumer.Traces) (processor.Traces, error) {
 			return &resourceDetectionTracesProcessor{cfg: cfg.(*resourceDetectionConfig), Traces: next}, nil
@@ -649,7 +668,7 @@ type transformProcessorConfig struct {
 	TraceStatements  []transformContextStatements `mapstructure:"trace_statements"`
 }
 
-var deleteKeyAttrRegex = regexp.MustCompile(`^delete_key\(attributes,\s*"([^"]+)"\)$`)
+var deleteKeyAttrRegex = regexp.MustCompile(`^delete_key\(resource\.attributes,\s*"([^"]+)"\)$`)
 
 func applyResourceTransformStatements(attrs pcommon.Map, groups []transformContextStatements) {
 	for _, g := range groups {
@@ -739,12 +758,20 @@ func newStubProcessorFactory(typeStr string) processor.Factory {
 }
 
 func testCollectorFactories() (otelcol.Factories, error) {
+	return buildTestCollectorFactories(newTransformProcessorFactory())
+}
+
+func testCollectorFactoriesWithRealTransform() (otelcol.Factories, error) {
+	return buildTestCollectorFactories(transformprocessor.NewFactory())
+}
+
+func buildTestCollectorFactories(transformFactory processor.Factory) (otelcol.Factories, error) {
 	var err error
 	factories := otelcol.Factories{
 		Telemetry: otelconftelemetry.NewFactory(),
 	}
 	factories.Extensions, err = otelcol.MakeFactoryMap[extension.Factory](
-		newStubExtensionFactory("googleclientauth"),
+		newStubExtensionFactory("google_client_auth"),
 		newStubExtensionFactory("file_storage"),
 		googlecontrolplaneextension.NewFactory(),
 	)
@@ -755,8 +782,10 @@ func testCollectorFactories() (otelcol.Factories, error) {
 	factories.Receivers, err = otelcol.MakeFactoryMap[receiver.Factory](
 		otlpreceiver.NewFactory(),
 		filelogreceiver.NewFactory(),
+		journaldreceiver.NewFactory(),
+		udplogreceiver.NewFactory(),
 		newStubReceiverFactory("nop"),
-		newStubReceiverFactory("hostmetrics"),
+		newStubReceiverFactory("host_metrics"),
 		iisreceiver.NewFactory(),
 	)
 	if err != nil {
@@ -775,9 +804,18 @@ func testCollectorFactories() (otelcol.Factories, error) {
 
 	factories.Processors, err = otelcol.MakeFactoryMap[processor.Factory](
 		googlepolicyprocessor.NewFactory(),
+		filterprocessor.NewFactory(),
 		newResourceDetectionProcessorFactory(),
-		newTransformProcessorFactory(),
+		transformFactory,
+		groupbyattrsprocessor.NewFactory(),
 		newStubProcessorFactory("queue_batch"),
+	)
+	if err != nil {
+		return otelcol.Factories{}, err
+	}
+
+	factories.Connectors, err = otelcol.MakeFactoryMap[connector.Factory](
+		forwardconnector.NewFactory(),
 	)
 	if err != nil {
 		return otelcol.Factories{}, err
@@ -811,12 +849,17 @@ func startCollectorWithURIs(t *testing.T, otelcolBin string, configURIs ...strin
 
 func startInProcessCollector(t *testing.T, configURIs ...string) *collectorHandle {
 	t.Helper()
+	return startInProcessCollectorWithFactories(t, testCollectorFactories, configURIs...)
+}
+
+func startInProcessCollectorWithFactories(t *testing.T, factories func() (otelcol.Factories, error), configURIs ...string) *collectorHandle {
+	t.Helper()
 	t.Setenv("FLEET_ID", "test-fleet")
 
 	logBuf := &syncBuffer{}
 	set := otelcol.CollectorSettings{
 		BuildInfo:               component.NewDefaultBuildInfo(),
-		Factories:               testCollectorFactories,
+		Factories:               factories,
 		DisableGracefulShutdown: true,
 		SkipSettingGRPCLogger:   true,
 		ConfigProviderSettings: otelcol.ConfigProviderSettings{
@@ -1627,6 +1670,92 @@ func TestPolicySetActiveSelfMetric(t *testing.T) {
 	}
 	if id, ok := attrs[googlecontrolplaneextension.AttrPolicySetID]; !ok || id != "" {
 		t.Errorf("%s = %q (present=%v), want present and empty; attributes: %v", googlecontrolplaneextension.AttrPolicySetID, id, ok, attrs)
+	}
+}
+
+// TestPolicySetActiveSelfMetric_CanonicalProcessorOverlay checks that replacing
+// processors on a canonical */googlecontrolplane pipeline without keeping
+// googlepolicy causes gcp.policy.set.active to report -1 when the policy set
+// targets that signal (even when non-canonical pipelines still run googlepolicy),
+// while leaving unrelated signals and overlays that keep googlepolicy active.
+func TestPolicySetActiveSelfMetric_CanonicalProcessorOverlay(t *testing.T) {
+	otelcolBin := resolveOtelcolBinary(t)
+
+	tests := []struct {
+		name         string
+		policyCase   string
+		processors   string
+		wantInactive bool
+	}{
+		{
+			name:         "missing_on_targeted_signal",
+			policyCase:   "drop_by_body_equals",
+			processors:   "[transform/googlecontrolplane]",
+			wantInactive: true,
+		},
+		{
+			name:         "missing_on_unrelated_signal",
+			policyCase:   "metric_drop_by_descriptor_name",
+			processors:   "[transform/googlecontrolplane]",
+			wantInactive: false,
+		},
+		{
+			name:         "retained_in_custom_processors",
+			policyCase:   "drop_by_body_equals",
+			processors:   "[transform/googlecontrolplane, googlepolicy]",
+			wantInactive: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tempDir, policiesDir := stagePoliciesDir(t, tc.policyCase)
+			overlayCfg := fmt.Sprintf(`service:
+  pipelines:
+    logs/googlecontrolplane:
+      processors: %s
+`, tc.processors)
+			overlayPath := filepath.Join(tempDir, "override_processors.yaml")
+			if err := os.WriteFile(overlayPath, []byte(overlayCfg), 0644); err != nil {
+				t.Fatalf("failed to write override_processors.yaml: %v", err)
+			}
+
+			h := startTestHarness(t, otelcolBin, tempDir, policiesDir, overlayPath)
+			// Skip any sample exported before startTestHarness observed the
+			// collector reach StateRunning (after pipeline processors started).
+			batchesBeforeReady := len(h.selfMockSrv.CollectedMetrics())
+			var (
+				value int64
+				attrs map[string]string
+				found bool
+			)
+			waitCondition(10*time.Second, 50*time.Millisecond, func() bool {
+				batches := h.selfMockSrv.CollectedMetrics()
+				if len(batches) <= batchesBeforeReady {
+					return false
+				}
+				value, attrs, found = latestPolicySetActive(batches[batchesBeforeReady:])
+				if !found {
+					return false
+				}
+				return tc.wantInactive || value > 0
+			})
+			h.col.shutdown(t)
+
+			if !found {
+				t.Fatalf("%s was not reported on the self metrics pipeline.\ncollector logs:\n%s", googlecontrolplaneextension.MetricPolicySetActive, h.col.logs())
+			}
+			if tc.wantInactive {
+				if value != -1 {
+					t.Errorf("%s = %d, want -1 when googlepolicy is absent from logs/googlecontrolplane", googlecontrolplaneextension.MetricPolicySetActive, value)
+				}
+			} else if value <= 0 {
+				t.Errorf("%s = %d, want positive integer revision (not -1 or 0)", googlecontrolplaneextension.MetricPolicySetActive, value)
+			}
+			if id, ok := attrs[googlecontrolplaneextension.AttrPolicySetID]; !ok || id != "" {
+				t.Errorf("%s = %q (present=%v), want present and empty; attributes: %v", googlecontrolplaneextension.AttrPolicySetID, id, ok, attrs)
+			}
+		})
 	}
 }
 
@@ -2923,6 +3052,421 @@ func TestPolicyIntegration_IISSourcePolicy(t *testing.T) {
 	}
 }
 
+// buildSimulatedIISScrape builds a single scrape payload matching upstream
+// iisreceiver's ResourceMetrics layout: one ResourceMetrics per IIS site
+// (resource attribute iis.site), one per application pool (resource attribute
+// iis.application_pool), and one with an empty resource for host-total metrics.
+func buildSimulatedIISScrape(ts pcommon.Timestamp) pmetric.Metrics {
+	const iisScopeName = "github.com/open-telemetry/opentelemetry-collector-contrib/receiver/iisreceiver"
+	md := pmetric.NewMetrics()
+
+	addSite := func(siteName string, getCount, postCount, recvBytes, sentBytes, activeConns int64) {
+		rm := md.ResourceMetrics().AppendEmpty()
+		rm.Resource().Attributes().PutStr("iis.site", siteName)
+		sm := rm.ScopeMetrics().AppendEmpty()
+		sm.Scope().SetName(iisScopeName)
+
+		req := sm.Metrics().AppendEmpty()
+		req.SetName("iis.request.count")
+		req.SetUnit("{requests}")
+		reqSum := req.SetEmptySum()
+		reqSum.SetIsMonotonic(true)
+		reqSum.SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+		dpGet := reqSum.DataPoints().AppendEmpty()
+		dpGet.SetTimestamp(ts)
+		dpGet.SetIntValue(getCount)
+		dpGet.Attributes().PutStr("request", "get")
+		dpPost := reqSum.DataPoints().AppendEmpty()
+		dpPost.SetTimestamp(ts)
+		dpPost.SetIntValue(postCount)
+		dpPost.Attributes().PutStr("request", "post")
+
+		netIO := sm.Metrics().AppendEmpty()
+		netIO.SetName("iis.network.io")
+		netIO.SetUnit("By")
+		netSum := netIO.SetEmptySum()
+		netSum.SetIsMonotonic(true)
+		netSum.SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+		dpRecv := netSum.DataPoints().AppendEmpty()
+		dpRecv.SetTimestamp(ts)
+		dpRecv.SetIntValue(recvBytes)
+		dpRecv.Attributes().PutStr("direction", "received")
+		dpSent := netSum.DataPoints().AppendEmpty()
+		dpSent.SetTimestamp(ts)
+		dpSent.SetIntValue(sentBytes)
+		dpSent.Attributes().PutStr("direction", "sent")
+
+		conn := sm.Metrics().AppendEmpty()
+		conn.SetName("iis.connection.active")
+		conn.SetUnit("{connections}")
+		connSum := conn.SetEmptySum()
+		connSum.SetIsMonotonic(false)
+		connSum.SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+		dpConn := connSum.DataPoints().AppendEmpty()
+		dpConn.SetTimestamp(ts)
+		dpConn.SetIntValue(activeConns)
+	}
+
+	addAppPool := func(poolName string, queueCount, rejected int64, includeState bool, state int64) {
+		rm := md.ResourceMetrics().AppendEmpty()
+		rm.Resource().Attributes().PutStr("iis.application_pool", poolName)
+		sm := rm.ScopeMetrics().AppendEmpty()
+		sm.Scope().SetName(iisScopeName)
+
+		q := sm.Metrics().AppendEmpty()
+		q.SetName("iis.request.queue.count")
+		q.SetUnit("{requests}")
+		qSum := q.SetEmptySum()
+		qSum.SetIsMonotonic(false)
+		qSum.SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+		dpQ := qSum.DataPoints().AppendEmpty()
+		dpQ.SetTimestamp(ts)
+		dpQ.SetIntValue(queueCount)
+
+		rej := sm.Metrics().AppendEmpty()
+		rej.SetName("iis.request.rejected")
+		rej.SetUnit("{requests}")
+		rejSum := rej.SetEmptySum()
+		rejSum.SetIsMonotonic(true)
+		rejSum.SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+		dpRej := rejSum.DataPoints().AppendEmpty()
+		dpRej.SetTimestamp(ts)
+		dpRej.SetIntValue(rejected)
+
+		if includeState {
+			st := sm.Metrics().AppendEmpty()
+			st.SetName("iis.application_pool.state")
+			st.SetUnit("{state}")
+			dpSt := st.SetEmptyGauge().DataPoints().AppendEmpty()
+			dpSt.SetTimestamp(ts)
+			dpSt.SetIntValue(state)
+		}
+	}
+
+	addSite("Default Web Site", 10, 2, 1000, 2000, 3)
+	addSite("Site2", 20, 4, 3000, 4000, 5)
+	addAppPool("DefaultAppPool", 1, 0, true, 3)
+	addAppPool("---1", 2, 1, false, 0)
+
+	// Host-total metric emitted with no iis.site or iis.application_pool resource attributes.
+	rmTotal := md.ResourceMetrics().AppendEmpty()
+	smTotal := rmTotal.ScopeMetrics().AppendEmpty()
+	smTotal.Scope().SetName(iisScopeName)
+	thr := smTotal.Metrics().AppendEmpty()
+	thr.SetName("iis.thread.active")
+	thr.SetUnit("{threads}")
+	thrSum := thr.SetEmptySum()
+	thrSum.SetIsMonotonic(false)
+	thrSum.SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+	dpThr := thrSum.DataPoints().AppendEmpty()
+	dpThr.SetTimestamp(ts)
+	dpThr.SetIntValue(42)
+
+	return md
+}
+
+// buildIISNormalizationOverlay extracts the exact IIS preprocessing pipeline
+// components (transform/iis_googlecontrolplane, groupbyattrs/iis_googlecontrolplane,
+// forward/iis_googlecontrolplane, and metrics/iis_googlecontrolplane) from the
+// provider's Windows golden config, substituting only the Windows-only
+// iis/googlecontrolplane receiver with an OTLP gRPC receiver so the exact
+// production pipeline runs end-to-end on Linux CI.
+func buildIISNormalizationOverlay(t *testing.T, tempDir, iisReceiverAddr string) string {
+	t.Helper()
+
+	goldenPath := filepath.Join("..", "..", "components", "google-built-opentelemetry-collector", "provider", "googlecontrolplaneprovider", "testdata", "policysets", "iis_source", "result_windows.yaml")
+	goldenBytes, err := os.ReadFile(goldenPath)
+	if err != nil {
+		t.Fatalf("failed to read Windows golden config %s: %v", goldenPath, err)
+	}
+	var golden map[string]any
+	if err := yaml.Unmarshal(goldenBytes, &golden); err != nil {
+		t.Fatalf("failed to unmarshal Windows golden config: %v", err)
+	}
+
+	processors, _ := golden["processors"].(map[string]any)
+	connectors, _ := golden["connectors"].(map[string]any)
+	serviceMap, _ := golden["service"].(map[string]any)
+	pipelinesMap, _ := serviceMap["pipelines"].(map[string]any)
+	iisPipeline, _ := pipelinesMap["metrics/iis_googlecontrolplane"].(map[string]any)
+	if processors["transform/iis_googlecontrolplane"] == nil ||
+		processors["groupbyattrs/iis_googlecontrolplane"] == nil ||
+		connectors["forward/iis_googlecontrolplane"] == nil ||
+		iisPipeline == nil {
+		t.Fatalf("Windows golden config %s missing IIS normalization components", goldenPath)
+	}
+
+	overlay := map[string]any{
+		"receivers": map[string]any{
+			"otlp/iis_sim": map[string]any{
+				"protocols": map[string]any{
+					"grpc": map[string]any{
+						"endpoint": iisReceiverAddr,
+					},
+				},
+			},
+		},
+		"processors": map[string]any{
+			"transform/iis_googlecontrolplane":    processors["transform/iis_googlecontrolplane"],
+			"groupbyattrs/iis_googlecontrolplane": processors["groupbyattrs/iis_googlecontrolplane"],
+		},
+		"connectors": map[string]any{
+			"forward/iis_googlecontrolplane": connectors["forward/iis_googlecontrolplane"],
+		},
+		"service": map[string]any{
+			"pipelines": map[string]any{
+				"metrics/iis_googlecontrolplane": map[string]any{
+					"receivers":  []any{"otlp/iis_sim"},
+					"processors": iisPipeline["processors"],
+					"exporters":  iisPipeline["exporters"],
+				},
+				"metrics/googlecontrolplane": map[string]any{
+					"receivers": []any{"forward/iis_googlecontrolplane"},
+				},
+			},
+		},
+	}
+
+	overlayBytes, err := yaml.Marshal(overlay)
+	if err != nil {
+		t.Fatalf("failed to marshal IIS normalization overlay: %v", err)
+	}
+	overlayPath := filepath.Join(tempDir, "iis_normalization_overlay.yaml")
+	if err := os.WriteFile(overlayPath, overlayBytes, 0644); err != nil {
+		t.Fatalf("failed to write IIS normalization overlay: %v", err)
+	}
+	return overlayPath
+}
+
+// TestPolicyIntegration_IISSourceNormalization verifies end-to-end through the
+// real transform, groupbyattrs, forward connector, and googlepolicy components
+// that IIS scrapes with multiple sites, multiple application pools, and
+// host-total counters:
+//   - promote iis.site and iis.application_pool onto datapoint attributes,
+//   - strip them from resource attributes,
+//   - compact all ResourceMetrics from one scrape into a single ResourceMetrics
+//     (preventing colliding target_info series in Cloud Monitoring),
+//   - preserve unique time series for every site and application pool without
+//     stamping empty labels on host-total metrics, and
+//   - remain filterable by MetricFilterPolicy datapoint matchers.
+func TestPolicyIntegration_IISSourceNormalization(t *testing.T) {
+	otelcolBin := resolveOtelcolBinary(t)
+
+	for _, tc := range []struct {
+		name           string
+		dropSite2      bool
+		wantPointCount int
+	}{
+		{
+			name:           "preserves_all_sites_and_app_pools_in_single_resource_metric",
+			dropSite2:      false,
+			wantPointCount: 16, // 5 per site * 2 sites + 3 DefaultAppPool + 2 ---1 + 1 thread.active
+		},
+		{
+			name:           "metric_filter_matches_promoted_iis_site_datapoint_attribute",
+			dropSite2:      true,
+			wantPointCount: 11, // Site2's 5 points dropped by MetricFilterPolicy
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tempDir := t.TempDir()
+			policiesDir := filepath.Join(tempDir, "policies")
+			if err := os.MkdirAll(policiesDir, 0755); err != nil {
+				t.Fatalf("failed to create policies directory: %v", err)
+			}
+			if tc.dropSite2 {
+				dropPolicy := `{
+  "type": "metric_filter",
+  "id": "drop-iis-site2",
+  "action": "ACTION_DROP",
+  "matchers": [
+    {
+      "target": {
+        "data_point_attribute_path": {
+          "segments": ["iis.site"]
+        }
+      },
+      "predicate": {
+        "equality": {
+          "string_value": "Site2"
+        }
+      }
+    }
+  ]
+}`
+				if err := os.WriteFile(filepath.Join(policiesDir, "01-drop-site2.json"), []byte(dropPolicy), 0644); err != nil {
+					t.Fatalf("failed to write metric_filter policy: %v", err)
+				}
+			}
+
+			ports := allocateEphemeralPorts(t, 1)
+			iisSimAddr := fmt.Sprintf("127.0.0.1:%d", ports[0])
+			overlayPath := buildIISNormalizationOverlay(t, tempDir, iisSimAddr)
+
+			pipelineCfgPath, _, _, _, selfMockSrv := stageTestPipelineConfig(t, tempDir)
+			uris := []string{
+				fmt.Sprintf("googlecontrolplane:file:%s", filepath.ToSlash(policiesDir)),
+				fmt.Sprintf("file:%s", filepath.ToSlash(pipelineCfgPath)),
+				fmt.Sprintf("file:%s", filepath.ToSlash(overlayPath)),
+			}
+			var col *collectorHandle
+			if otelcolBin == "" {
+				col = startInProcessCollectorWithFactories(t, testCollectorFactoriesWithRealTransform, uris...)
+			} else {
+				col = startSubprocessCollector(t, otelcolBin, uris...)
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+
+			iisConn, err := grpc.NewClient(iisSimAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+			if err != nil {
+				col.shutdown(t)
+				t.Fatalf("failed to connect to simulated IIS OTLP receiver %s: %v", iisSimAddr, err)
+			}
+			t.Cleanup(func() {
+				_ = iisConn.Close()
+			})
+
+			scrapeTS := pcommon.NewTimestampFromTime(time.Unix(1700000000, 0))
+			scrape := buildSimulatedIISScrape(scrapeTS)
+			if _, err := pmetricotlp.NewGRPCClient(iisConn).Export(ctx, pmetricotlp.NewExportRequestFromMetrics(scrape)); err != nil {
+				col.shutdown(t)
+				t.Fatalf("failed to export simulated IIS scrape: %v\nlogs:\n%s", err, col.logs())
+			}
+
+			// Wait until the IIS batch lands on selfMockSrv (metrics/googlecontrolplane -> otlp_grpc/default_gcp_destination).
+			var iisBatch pmetric.Metrics
+			foundIIS := waitCondition(5*time.Second, 50*time.Millisecond, func() bool {
+				for _, b := range selfMockSrv.CollectedMetrics() {
+					for i := 0; i < b.ResourceMetrics().Len(); i++ {
+						sms := b.ResourceMetrics().At(i).ScopeMetrics()
+						for j := 0; j < sms.Len(); j++ {
+							ms := sms.At(j).Metrics()
+							for k := 0; k < ms.Len(); k++ {
+								if strings.HasPrefix(ms.At(k).Name(), "iis.") {
+									iisBatch = b
+									return true
+								}
+							}
+						}
+					}
+				}
+				return false
+			})
+			col.shutdown(t)
+
+			if !foundIIS {
+				t.Fatalf("timed out waiting for normalized IIS metrics on default_gcp_destination\nlogs:\n%s", col.logs())
+			}
+
+			// Verify transform/iis_googlecontrolplane emitted no OTTL path-rewriting notices, warnings, or errors.
+			for _, line := range strings.Split(col.logs(), "\n") {
+				if !strings.Contains(line, "transform/iis_googlecontrolplane") {
+					continue
+				}
+				lower := strings.ToLower(line)
+				if strings.Contains(lower, "deprecated") || strings.Contains(lower, "modified") || strings.Contains(lower, "rewrite") || strings.Contains(lower, "\twarn\t") || strings.Contains(lower, "\terror\t") {
+					t.Errorf("unexpected transform/iis_googlecontrolplane log: %s", line)
+				}
+			}
+
+			// All 5 ResourceMetrics from the single scrape must have compacted into 1 ResourceMetrics.
+			if got := iisBatch.ResourceMetrics().Len(); got != 1 {
+				t.Fatalf("expected 1 compacted ResourceMetrics for IIS scrape, got %d", got)
+			}
+
+			rm := iisBatch.ResourceMetrics().At(0)
+			if _, exists := rm.Resource().Attributes().Get("iis.site"); exists {
+				t.Errorf("resource attribute iis.site must be deleted after promotion")
+			}
+			if _, exists := rm.Resource().Attributes().Get("iis.application_pool"); exists {
+				t.Errorf("resource attribute iis.application_pool must be deleted after promotion")
+			}
+
+			type seriesKey struct {
+				metric string
+				attrs  string
+			}
+			seenSeries := map[seriesKey]int64{}
+			formatAttrs := func(m pcommon.Map) string {
+				keys := make([]string, 0, m.Len())
+				for k := range m.All() {
+					keys = append(keys, k)
+				}
+				sort.Strings(keys)
+				parts := make([]string, 0, len(keys))
+				for _, k := range keys {
+					v, _ := m.Get(k)
+					parts = append(parts, fmt.Sprintf("%s=%s", k, v.AsString()))
+				}
+				return strings.Join(parts, ",")
+			}
+
+			for i := 0; i < rm.ScopeMetrics().Len(); i++ {
+				ms := rm.ScopeMetrics().At(i).Metrics()
+				for j := 0; j < ms.Len(); j++ {
+					m := ms.At(j)
+					var dps pmetric.NumberDataPointSlice
+					switch m.Type() {
+					case pmetric.MetricTypeSum:
+						dps = m.Sum().DataPoints()
+					case pmetric.MetricTypeGauge:
+						dps = m.Gauge().DataPoints()
+					default:
+						t.Fatalf("unexpected metric type %v for %s", m.Type(), m.Name())
+					}
+					for k := 0; k < dps.Len(); k++ {
+						dp := dps.At(k)
+						key := seriesKey{metric: m.Name(), attrs: formatAttrs(dp.Attributes())}
+						if _, dup := seenSeries[key]; dup {
+							t.Errorf("duplicate time series encountered: %+v", key)
+						}
+						seenSeries[key] = dp.IntValue()
+					}
+				}
+			}
+
+			if len(seenSeries) != tc.wantPointCount {
+				t.Errorf("exported unique series count = %d, want %d; got series: %+v", len(seenSeries), tc.wantPointCount, seenSeries)
+			}
+
+			// Verify representative site, app pool, and host-total series.
+			wantPresent := map[seriesKey]int64{
+				{metric: "iis.request.count", attrs: "iis.site=Default Web Site,request=get"}:  10,
+				{metric: "iis.network.io", attrs: "direction=received,iis.site=Default Web Site"}: 1000,
+				{metric: "iis.request.queue.count", attrs: "iis.application_pool=DefaultAppPool"}: 1,
+				{metric: "iis.request.queue.count", attrs: "iis.application_pool=---1"}:           2,
+				{metric: "iis.request.rejected", attrs: "iis.application_pool=DefaultAppPool"}:    0,
+				{metric: "iis.request.rejected", attrs: "iis.application_pool=---1"}:              1,
+				{metric: "iis.application_pool.state", attrs: "iis.application_pool=DefaultAppPool"}: 3,
+				// Host-total metric must not receive empty iis.site or iis.application_pool attributes.
+				{metric: "iis.thread.active", attrs: ""}: 42,
+			}
+			if !tc.dropSite2 {
+				wantPresent[seriesKey{metric: "iis.request.count", attrs: "iis.site=Site2,request=get"}] = 20
+				wantPresent[seriesKey{metric: "iis.network.io", attrs: "direction=sent,iis.site=Site2"}] = 4000
+				wantPresent[seriesKey{metric: "iis.connection.active", attrs: "iis.site=Site2"}] = 5
+			}
+			for key, wantVal := range wantPresent {
+				gotVal, ok := seenSeries[key]
+				if !ok {
+					t.Errorf("missing expected series %+v", key)
+				} else if gotVal != wantVal {
+					t.Errorf("series %+v value = %d, want %d", key, gotVal, wantVal)
+				}
+			}
+			if tc.dropSite2 {
+				for key := range seenSeries {
+					if strings.Contains(key.attrs, "iis.site=Site2") {
+						t.Errorf("expected Site2 series to be dropped by MetricFilterPolicy, got %+v", key)
+					}
+				}
+			}
+		})
+	}
+}
+
 // TestSelfObservabilityBypassesTelemetryPolicies verifies that customer log_filter
 // and metric_filter policies (even catch-all ACTION_DROP rules) do not drop collector
 // self-observability logs (e.g. gcp.policy.evaluate.error) or metrics (e.g.
@@ -3058,6 +3602,741 @@ func TestFileLogSourcePolicy_Integration(t *testing.T) {
 	if filepath.Clean(foundFilePath) != filepath.Clean(logFilePath) {
 		t.Errorf("expected log.file.path attribute %q, got %q", logFilePath, foundFilePath)
 	}
+}
+
+func TestFileLogSourcePolicy_RetryOnFailure(t *testing.T) {
+	tempDir := t.TempDir()
+	logsDir := filepath.Join(tempDir, "logs")
+	if err := os.MkdirAll(logsDir, 0755); err != nil {
+		t.Fatalf("failed to create logs directory: %v", err)
+	}
+	logFilePath := filepath.Join(logsDir, "app.log")
+
+	policiesDir := filepath.Join(tempDir, "policies")
+	if err := os.MkdirAll(policiesDir, 0755); err != nil {
+		t.Fatalf("failed to create policies directory: %v", err)
+	}
+	policyContent := fmt.Sprintf(`{
+  "type": "file_log_source",
+  "id": "app-filelog-source",
+  "included_paths": [%q]
+}`, filepath.ToSlash(logFilePath))
+	if err := os.WriteFile(filepath.Join(policiesDir, "01-filelog.json"), []byte(policyContent), 0644); err != nil {
+		t.Fatalf("failed to write filelog source policy: %v", err)
+	}
+	policyURI := fmt.Sprintf("googlecontrolplane:file:%s", filepath.ToSlash(policiesDir))
+
+	resolveFileLogConfig := func(t *testing.T, uris ...string) *filelogreceiver.FileLogConfig {
+		t.Helper()
+		t.Setenv("FLEET_ID", "test-fleet")
+		t.Cleanup(func() {
+			googlepolicy.SetActivePolicySet(nil)
+		})
+		resolver, err := confmap.NewResolver(confmap.ResolverSettings{
+			URIs: uris,
+			ProviderFactories: []confmap.ProviderFactory{
+				googlecontrolplaneprovider.NewFactory(),
+				yamlprovider.NewFactory(),
+			},
+			DefaultScheme: "yaml",
+		})
+		if err != nil {
+			t.Fatalf("failed to create confmap resolver: %v", err)
+		}
+		t.Cleanup(func() {
+			if err := resolver.Shutdown(context.Background()); err != nil {
+				t.Errorf("failed to shut down confmap resolver: %v", err)
+			}
+		})
+		conf, err := resolver.Resolve(context.Background())
+		if err != nil {
+			t.Fatalf("failed to resolve config: %v", err)
+		}
+		sub, err := conf.Sub("receivers::file_log/googlecontrolplane")
+		if err != nil {
+			t.Fatalf("failed to extract file_log/googlecontrolplane config: %v", err)
+		}
+		cfg := filelogreceiver.NewFactory().CreateDefaultConfig().(*filelogreceiver.FileLogConfig)
+		if err := sub.Unmarshal(cfg); err != nil {
+			t.Fatalf("failed to unmarshal file_log/googlecontrolplane config: %v", err)
+		}
+		return cfg
+	}
+
+	t.Run("enables_retry_with_upstream_defaults_and_allows_override", func(t *testing.T) {
+		cfg := resolveFileLogConfig(t, policyURI)
+		if !cfg.RetryOnFailure.Enabled {
+			t.Fatalf("expected retry_on_failure.enabled=true, got false")
+		}
+		if cfg.RetryOnFailure.InitialInterval != time.Second {
+			t.Errorf("expected initial_interval=1s, got %v", cfg.RetryOnFailure.InitialInterval)
+		}
+		if cfg.RetryOnFailure.MaxInterval != 30*time.Second {
+			t.Errorf("expected max_interval=30s, got %v", cfg.RetryOnFailure.MaxInterval)
+		}
+		if cfg.RetryOnFailure.MaxElapsedTime != 5*time.Minute {
+			t.Errorf("expected max_elapsed_time=5m, got %v", cfg.RetryOnFailure.MaxElapsedTime)
+		}
+
+		overrideCfg := resolveFileLogConfig(
+			t,
+			policyURI,
+			"yaml:receivers::file_log/googlecontrolplane::retry_on_failure::enabled: false",
+		)
+		if overrideCfg.RetryOnFailure.Enabled {
+			t.Fatalf("expected yaml override to set retry_on_failure.enabled=false, got true")
+		}
+		if overrideCfg.RetryOnFailure.InitialInterval != time.Second ||
+			overrideCfg.RetryOnFailure.MaxInterval != 30*time.Second ||
+			overrideCfg.RetryOnFailure.MaxElapsedTime != 5*time.Minute {
+			t.Errorf("expected yaml override to preserve backoff defaults, got %+v", overrideCfg.RetryOnFailure)
+		}
+	})
+
+	t.Run("retries_transient_enospc_and_stops_promptly", func(t *testing.T) {
+		if resolveOtelcolBinary(t) != "" {
+			t.Skip("cannot inject transient queue_batch ENOSPC into external --otelcol binary")
+		}
+
+		const (
+			readyMsg         = "filelog-retry-ready-marker"
+			retryMsg         = "filelog-retry-after-enospc"
+			syncRetryMsg     = "filelog-sync-retry-after-enospc"
+			shutdownMsg      = "filelog-retry-block-until-shutdown"
+			emitterBatchSize = 100
+		)
+
+		var (
+			transientFailures atomic.Int32
+			asyncBatchSize    atomic.Int32
+			syncFailures      atomic.Int32
+			syncBatchSize     atomic.Int32
+			shutdownRetryOnce sync.Once
+		)
+		shutdownRetryStarted := make(chan struct{})
+
+		factoriesFn := func() (otelcol.Factories, error) {
+			factories, err := testCollectorFactories()
+			if err != nil {
+				return otelcol.Factories{}, err
+			}
+			qbType := component.MustNewType("queue_batch")
+			baseQB := factories.Processors[qbType]
+			factories.Processors[qbType] = processor.NewFactory(
+				qbType,
+				baseQB.CreateDefaultConfig,
+				processor.WithTraces(baseQB.CreateTraces, component.StabilityLevelAlpha),
+				processor.WithMetrics(baseQB.CreateMetrics, component.StabilityLevelAlpha),
+				processor.WithLogs(func(ctx context.Context, set processor.Settings, cfg component.Config, next consumer.Logs) (processor.Logs, error) {
+					proc, err := baseQB.CreateLogs(ctx, set, cfg, next)
+					if err != nil || set.ID.Name() != "default_gcp_destination_batch_logs" {
+						return proc, err
+					}
+					return &interceptLogsProcessor{
+						Logs: proc,
+						consume: func(cctx context.Context, ld plog.Logs) error {
+							bodies := extractAllLogBodies([]plog.Logs{ld})
+							if slices.Contains(bodies, retryMsg) && transientFailures.CompareAndSwap(0, 1) {
+								asyncBatchSize.Store(int32(ld.LogRecordCount()))
+								return syscall.ENOSPC
+							}
+							if slices.Contains(bodies, syncRetryMsg) && syncFailures.CompareAndSwap(0, 1) {
+								syncBatchSize.Store(int32(ld.LogRecordCount()))
+								return syscall.ENOSPC
+							}
+							if slices.Contains(bodies, shutdownMsg) {
+								shutdownRetryOnce.Do(func() { close(shutdownRetryStarted) })
+								return syscall.ENOSPC
+							}
+							return proc.ConsumeLogs(cctx, ld)
+						},
+					}, nil
+				}, component.StabilityLevelAlpha),
+			)
+			return factories, nil
+		}
+
+		h := newTestHarness(t, tempDir)
+		col := startInProcessCollectorWithFactories(
+			t,
+			factoriesFn,
+			policyURI,
+			fmt.Sprintf("file:%s", filepath.ToSlash(h.pipelineCfgPath)),
+		)
+
+		appendRaw := func(data string) {
+			t.Helper()
+			f, err := os.OpenFile(logFilePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+			if err != nil {
+				t.Fatalf("failed to open log file %s: %v", logFilePath, err)
+			}
+			if _, err := f.WriteString(data); err != nil {
+				_ = f.Close()
+				t.Fatalf("failed to write to log file: %v", err)
+			}
+			if err := f.Close(); err != nil {
+				t.Fatalf("failed to close log file: %v", err)
+			}
+		}
+
+		waitForBodyCount := func(target string) int {
+			t.Helper()
+			deadline := time.Now().Add(10 * time.Second)
+			var count int
+			for time.Now().Before(deadline) {
+				count = 0
+				for _, body := range extractAllLogBodies(h.selfMockSrv.CollectedLogs()) {
+					if body == target {
+						count++
+					}
+				}
+				if count > 0 {
+					return count
+				}
+				time.Sleep(100 * time.Millisecond)
+			}
+			return count
+		}
+
+		// Wait until filelog is actively tailing app.log past start_at: end.
+		readyDeadline := time.Now().Add(10 * time.Second)
+		for !slices.Contains(extractAllLogBodies(h.selfMockSrv.CollectedLogs()), readyMsg) {
+			if time.Now().After(readyDeadline) {
+				t.Fatalf("timed out waiting for ready marker.\ncollector logs:\n%s", col.logs())
+			}
+			appendRaw(readyMsg + "\n")
+			time.Sleep(200 * time.Millisecond)
+		}
+
+		// Async emitter path (< 100 entries): write once and confirm retry after ENOSPC.
+		appendRaw(retryMsg + "\n")
+		if got := waitForBodyCount(retryMsg); got != 1 {
+			t.Fatalf("expected %q to be delivered once after transient ENOSPC, got %d.\ncollector logs:\n%s", retryMsg, got, col.logs())
+		}
+		if got := transientFailures.Load(); got != 1 {
+			t.Fatalf("expected 1 injected async ENOSPC failure, got %d", got)
+		}
+		if got := asyncBatchSize.Load(); got <= 0 || got >= emitterBatchSize {
+			t.Fatalf("expected async batch size in (0, %d), got %d", emitterBatchSize, got)
+		}
+
+		// Synchronous emitter path (>= 100 entries): write one full batch and confirm retry after ENOSPC.
+		syncBatch := strings.Repeat("filelog-sync-pad\n", emitterBatchSize-1) + syncRetryMsg + "\n"
+		appendRaw(syncBatch)
+		if got := waitForBodyCount(syncRetryMsg); got != 1 {
+			t.Fatalf("expected %q to be delivered once after transient ENOSPC, got %d.\ncollector logs:\n%s", syncRetryMsg, got, col.logs())
+		}
+		if got := syncFailures.Load(); got != 1 {
+			t.Fatalf("expected 1 injected sync ENOSPC failure, got %d", got)
+		}
+		if got := syncBatchSize.Load(); got < emitterBatchSize {
+			t.Fatalf("expected sync batch size >= %d, got %d", emitterBatchSize, got)
+		}
+
+		if strings.Contains(col.logs(), "Enable retry_on_failure") {
+			t.Errorf("unexpected disabled retry_on_failure log message.\ncollector logs:\n%s", col.logs())
+		}
+
+		// Trigger persistent ENOSPC on a synchronous 100-entry batch and verify shutdown cancels backoff promptly.
+		shutdownBatch := strings.Repeat("filelog-sync-pad\n", emitterBatchSize-1) + shutdownMsg + "\n"
+		appendRaw(shutdownBatch)
+		select {
+		case <-shutdownRetryStarted:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for shutdown retry to start.\ncollector logs:\n%s", col.logs())
+		}
+		stopStart := time.Now()
+		col.shutdown(t)
+		if elapsed := time.Since(stopStart); elapsed >= 5*time.Second {
+			t.Errorf("expected shutdown to cancel retry_on_failure backoff promptly, took %v", elapsed)
+		}
+	})
+}
+
+func TestFileLogSourcePolicy_ExcludesArchives_Integration(t *testing.T) {
+	otelcolBin := resolveOtelcolBinary(t)
+	tempDir := t.TempDir()
+
+	logsDir := filepath.Join(tempDir, "logs")
+	if err := os.MkdirAll(logsDir, 0755); err != nil {
+		t.Fatalf("failed to create logs directory: %v", err)
+	}
+
+	// Pre-create init.log before starting the collector so observing an appended line
+	// proves the initial start_at=end scan finished before new test files are written.
+	initLogPath := filepath.Join(logsDir, "init.log")
+	if err := os.WriteFile(initLogPath, nil, 0644); err != nil {
+		t.Fatalf("failed to create init log: %v", err)
+	}
+
+	policiesDir := filepath.Join(tempDir, "policies")
+	if err := os.MkdirAll(policiesDir, 0755); err != nil {
+		t.Fatalf("failed to create policies directory: %v", err)
+	}
+
+	policyContent := fmt.Sprintf(`{
+  "type": "file_log_source",
+  "id": "archive-exclude-filelog-source",
+  "included_paths": [%q]
+}`, filepath.ToSlash(filepath.Join(logsDir, "**", "*")))
+	if err := os.WriteFile(filepath.Join(policiesDir, "01-filelog.json"), []byte(policyContent), 0644); err != nil {
+		t.Fatalf("failed to write filelog source policy: %v", err)
+	}
+
+	h := startTestHarness(t, otelcolBin, tempDir, policiesDir)
+
+	collectBodiesAndPaths := func() (map[string]bool, []string) {
+		bodies := make(map[string]bool)
+		var paths []string
+		for _, ld := range h.selfMockSrv.CollectedLogs() {
+			for i := 0; i < ld.ResourceLogs().Len(); i++ {
+				rl := ld.ResourceLogs().At(i)
+				for j := 0; j < rl.ScopeLogs().Len(); j++ {
+					sl := rl.ScopeLogs().At(j)
+					for k := 0; k < sl.LogRecords().Len(); k++ {
+						lr := sl.LogRecords().At(k)
+						bodies[lr.Body().Str()] = true
+						if fp, ok := lr.Attributes().Get("log.file.path"); ok {
+							paths = append(paths, filepath.Clean(fp.Str()))
+						}
+					}
+				}
+			}
+		}
+		return bodies, paths
+	}
+
+	const readyMsg = "filelog-watcher-ready"
+	appendReady := func() {
+		f, err := os.OpenFile(initLogPath, os.O_WRONLY|os.O_APPEND, 0644)
+		if err != nil {
+			t.Fatalf("failed to open init log: %v", err)
+		}
+		if _, err := f.WriteString(readyMsg + "\n"); err != nil {
+			_ = f.Close()
+			t.Fatalf("failed to write init log: %v", err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatalf("failed to close init log: %v", err)
+		}
+	}
+
+	ready := false
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); {
+		bodies, _ := collectBodiesAndPaths()
+		if bodies[readyMsg] {
+			ready = true
+			break
+		}
+		appendReady()
+		time.Sleep(200 * time.Millisecond)
+	}
+	if !ready {
+		h.col.shutdown(t)
+		t.Fatalf("timed out waiting for filelog watcher readiness.\ncollector logs:\n%s", h.col.logs())
+	}
+
+	writeRelFile := func(rel, line string) string {
+		full := filepath.Join(logsDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0755); err != nil {
+			t.Fatalf("failed to mkdir for %s: %v", rel, err)
+		}
+		if err := os.WriteFile(full, []byte(line+"\n"), 0644); err != nil {
+			t.Fatalf("failed to write %s: %v", rel, err)
+		}
+		return filepath.Clean(full)
+	}
+
+	// Distinct file stems avoid collisions on case-insensitive filesystems.
+	excludedFiles := []string{
+		"lower.gz", "lower.tar.gz", "lower.bz2", "lower.xz", "lower.zst", "lower.zip",
+		"lower.tgz", "lower.tbz2", "lower.txz", "lower.tzst", "lower.tar",
+		"upper.GZ", "upper.TAR.GZ", "upper.BZ2", "upper.XZ", "upper.ZST", "upper.ZIP",
+		"upper.TGZ", "upper.TBZ2", "upper.TXZ", "upper.TZST", "upper.TAR",
+		"mixed.Gz", "mixed.Bz2", "mixed.Xz", "mixed.Zst", "mixed.Zip",
+		"mixed.Tgz", "mixed.TbZ2", "mixed.TxZ", "mixed.TzSt", "mixed.TaR",
+		"nested/deep/archive.TGZ",
+		"nested/deep/archive.tar",
+		"nested/deep/archive.Gz",
+		"nested/app[1]/bracket.TGZ",
+	}
+	excludedPaths := make(map[string]bool, len(excludedFiles))
+	excludedBodies := make(map[string]bool, len(excludedFiles))
+	for _, rel := range excludedFiles {
+		body := "excluded:" + rel
+		excludedPaths[writeRelFile(rel, body)] = true
+		excludedBodies[body] = true
+	}
+
+	allowedFiles := []string{
+		"ok.log",
+		"app.gz.log",
+		"app.TAR.txt",
+		"appgz",
+		"apptar",
+		"app.gzip",
+		"dir.gz/inside.log",
+		"dir.TAR/inside.log",
+		"nested/deep/sub.log",
+	}
+	expectedBodies := make(map[string]string, len(allowedFiles))
+	for _, rel := range allowedFiles {
+		body := "allowed:" + rel
+		writeRelFile(rel, body)
+		expectedBodies[rel] = body
+	}
+
+	allAllowedSeen := func(bodies map[string]bool) bool {
+		for _, body := range expectedBodies {
+			if !bodies[body] {
+				return false
+			}
+		}
+		return true
+	}
+
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); {
+		bodies, _ := collectBodiesAndPaths()
+		if allAllowedSeen(bodies) {
+			break
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+
+	// Write a trailing sentinel after allowed files are observed to ensure at least one
+	// additional full poll cycle finishes while all excluded files are present.
+	const sentinelBody = "allowed:sentinel"
+	writeRelFile("sentinel.log", sentinelBody)
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); {
+		bodies, _ := collectBodiesAndPaths()
+		if bodies[sentinelBody] {
+			break
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+
+	h.col.shutdown(t)
+
+	bodies, paths := collectBodiesAndPaths()
+	for rel, body := range expectedBodies {
+		if !bodies[body] {
+			t.Errorf("expected allowed file %q (body %q) to be ingested", rel, body)
+		}
+	}
+	if !bodies[sentinelBody] {
+		t.Errorf("expected sentinel file (body %q) to be ingested", sentinelBody)
+	}
+	for _, p := range paths {
+		if excludedPaths[p] {
+			t.Errorf("expected archive file %q to be excluded, but it was ingested", p)
+		}
+	}
+	for body := range excludedBodies {
+		if bodies[body] {
+			t.Errorf("expected archive body %q to be excluded, but it was ingested", body)
+		}
+	}
+}
+
+func TestUdpLogSourcePolicy_Integration(t *testing.T) {
+	otelcolBin := resolveOtelcolBinary(t)
+
+	runSubtest := func(t *testing.T, enableStableGate bool) {
+		if enableStableGate {
+			if otelcolBin != "" {
+				t.Skip("cannot toggle in-process feature gate when running external --otelcol binary")
+			}
+			const gateID = "stanza.udp.useStableNetworkAttributes"
+			wasEnabled := false
+			featuregate.GlobalRegistry().VisitAll(func(g *featuregate.Gate) {
+				if g.ID() == gateID {
+					wasEnabled = g.IsEnabled()
+				}
+			})
+			if err := featuregate.GlobalRegistry().Set(gateID, true); err != nil {
+				t.Fatalf("failed to enable %s: %v", gateID, err)
+			}
+			t.Cleanup(func() {
+				if err := featuregate.GlobalRegistry().Set(gateID, wasEnabled); err != nil {
+					t.Errorf("failed to restore %s: %v", gateID, err)
+				}
+			})
+		}
+
+		tempDir := t.TempDir()
+		policiesDir := filepath.Join(tempDir, "policies")
+		if err := os.MkdirAll(policiesDir, 0755); err != nil {
+			t.Fatalf("failed to create policies directory: %v", err)
+		}
+
+		udpPort := allocateEphemeralPorts(t, 1)[0]
+
+		// Write two policies targeting the same listener via IPv4 and IPv4-mapped IPv6
+		// to prove deduplication avoids EADDRINUSE, plus a LogTransformPolicy that matches
+		// on integer network.local.port to prove downstream policy interoperability.
+		udpPolicy1 := fmt.Sprintf(`{
+  "type": "udp_log_source",
+  "id": "udp-source-primary",
+  "listen_address": "127.0.0.1:%d"
+}`, udpPort)
+		udpPolicy2 := fmt.Sprintf(`{
+  "type": "udp_log_source",
+  "id": "udp-source-mapped-dup",
+  "listen_address": "[::ffff:127.0.0.1]:%d"
+}`, udpPort)
+		transformPolicy := fmt.Sprintf(`{
+  "type": "log_transform",
+  "id": "tag-by-udp-port",
+  "matchers": [
+    {
+      "target": {"log_attribute_path": {"segments": ["network.transport"]}},
+      "predicate": {"equality": {"string_value": "udp"}}
+    },
+    {
+      "target": {"log_attribute_path": {"segments": ["network.local.port"]}},
+      "predicate": {"equality": {"int_value": %d}}
+    }
+  ],
+  "additions": [
+    {
+      "target": {"log_attribute_path": {"segments": ["matched.udp.port"]}},
+      "value": {"string_value": "yes"}
+    }
+  ]
+}`, udpPort)
+
+		if err := os.WriteFile(filepath.Join(policiesDir, "01-udp-primary.json"), []byte(udpPolicy1), 0644); err != nil {
+			t.Fatalf("failed to write primary udp policy: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(policiesDir, "02-udp-dup.json"), []byte(udpPolicy2), 0644); err != nil {
+			t.Fatalf("failed to write duplicate udp policy: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(policiesDir, "03-transform.json"), []byte(transformPolicy), 0644); err != nil {
+			t.Fatalf("failed to write transform policy: %v", err)
+		}
+
+		h := startTestHarness(t, otelcolBin, tempDir, policiesDir)
+
+		dstAddr := &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: udpPort}
+		senderConn, err := net.DialUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0}, dstAddr)
+		if err != nil {
+			t.Fatalf("failed to dial UDP listener: %v", err)
+		}
+		defer senderConn.Close()
+		senderPort := senderConn.LocalAddr().(*net.UDPAddr).Port
+
+		type testPacket struct {
+			wire     []byte
+			wantBody string
+		}
+		packets := []testPacket{
+			{
+				wire:     []byte("<134>1 2026-12-09T12:00:00Z host app - - - hello spaces  \r\n"),
+				wantBody: "<134>1 2026-12-09T12:00:00Z host app - - - hello spaces  ",
+			},
+			{
+				wire:     []byte("  line1\nline2  \r\n"),
+				wantBody: "  line1\nline2  ",
+			},
+			{
+				wire:     []byte("ctrl-trimmed\t\x00\r\n"),
+				wantBody: "ctrl-trimmed",
+			},
+			{
+				wire:     []byte{'b', 'a', 'd', 0xff, 'u', 't', 'f', '8', '\n'},
+				wantBody: "bad\ufffdutf8",
+			},
+		}
+
+		sendAll := func() {
+			for _, pkt := range packets {
+				if _, writeErr := senderConn.Write(pkt.wire); writeErr != nil {
+					t.Fatalf("failed to send UDP datagram: %v", writeErr)
+				}
+			}
+		}
+
+		// Allow udplog receiver to finish binding, then retry sending until all 3 bodies arrive.
+		time.Sleep(300 * time.Millisecond)
+		sendAll()
+
+		deadline := time.Now().Add(10 * time.Second)
+		foundByBody := make(map[string]plog.LogRecord)
+		for time.Now().Before(deadline) {
+			for _, ld := range h.selfMockSrv.CollectedLogs() {
+				for i := 0; i < ld.ResourceLogs().Len(); i++ {
+					rl := ld.ResourceLogs().At(i)
+					for j := 0; j < rl.ScopeLogs().Len(); j++ {
+						sl := rl.ScopeLogs().At(j)
+						for k := 0; k < sl.LogRecords().Len(); k++ {
+							lr := sl.LogRecords().At(k)
+							body := lr.Body().Str()
+							for _, pkt := range packets {
+								if body == pkt.wantBody {
+									if _, exists := foundByBody[body]; !exists {
+										cloned := plog.NewLogRecord()
+										lr.CopyTo(cloned)
+										foundByBody[body] = cloned
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+			if len(foundByBody) == len(packets) {
+				break
+			}
+			sendAll()
+			time.Sleep(200 * time.Millisecond)
+		}
+
+		h.col.shutdown(t)
+
+		forbiddenAttrs := []string{
+			"net.transport",
+			"net.host.ip",
+			"net.host.port",
+			"net.host.name",
+			"net.peer.ip",
+			"net.peer.port",
+			"net.peer.name",
+			"server.port",
+			"server.address",
+			"client.port",
+			"client.address",
+		}
+
+		for _, pkt := range packets {
+			lr, ok := foundByBody[pkt.wantBody]
+			if !ok {
+				t.Fatalf("expected UDP log body %q not received (got %d/%d).\ncollector logs:\n%s",
+					pkt.wantBody, len(foundByBody), len(packets), h.col.logs())
+			}
+
+			// Verify LogRecord body, timestamp, and severity contract.
+			if lr.Body().Type() != pcommon.ValueTypeStr || lr.Body().Str() != pkt.wantBody {
+				t.Errorf("body mismatch: got (%v, %q), want (Str, %q)", lr.Body().Type(), lr.Body().Str(), pkt.wantBody)
+			}
+			if lr.ObservedTimestamp() == 0 {
+				t.Errorf("expected ObservedTimestamp to be set for %q", pkt.wantBody)
+			}
+			if lr.Timestamp() != 0 {
+				t.Errorf("expected Timestamp to be unset (0), got %v", lr.Timestamp())
+			}
+			if lr.SeverityNumber() != plog.SeverityNumberUnspecified || lr.SeverityText() != "" {
+				t.Errorf("expected Severity to be unset, got (%v, %q)", lr.SeverityNumber(), lr.SeverityText())
+			}
+
+			// Verify normalized socket network attributes and types.
+			attrs := lr.Attributes()
+			checkStrAttr := func(key, want string) {
+				v, exists := attrs.Get(key)
+				if !exists {
+					t.Errorf("missing attribute %q (want %q)", key, want)
+					return
+				}
+				if v.Type() != pcommon.ValueTypeStr || v.Str() != want {
+					t.Errorf("attribute %q mismatch: type=%v val=%q, want (Str, %q)", key, v.Type(), v.AsString(), want)
+				}
+			}
+			checkIntAttr := func(key string, want int64) {
+				v, exists := attrs.Get(key)
+				if !exists {
+					t.Errorf("missing attribute %q (want int %d)", key, want)
+					return
+				}
+				if v.Type() != pcommon.ValueTypeInt || v.Int() != want {
+					t.Errorf("attribute %q mismatch: type=%v val=%q, want (Int, %d)", key, v.Type(), v.AsString(), want)
+				}
+			}
+			checkStrAttr("network.transport", "udp")
+			checkStrAttr("network.local.address", "127.0.0.1")
+			checkIntAttr("network.local.port", int64(udpPort))
+			checkStrAttr("network.peer.address", "127.0.0.1")
+			checkIntAttr("network.peer.port", int64(senderPort))
+			checkStrAttr("matched.udp.port", "yes")
+
+			// Verify no deprecated net.* or legacy server.*/client.* attributes leaked.
+			for _, forbidden := range forbiddenAttrs {
+				if v, exists := attrs.Get(forbidden); exists {
+					t.Errorf("unexpected attribute %q=%q leaked on UDP log record", forbidden, v.AsString())
+				}
+			}
+		}
+	}
+
+	t.Run("default_legacy_stanza_attributes", func(t *testing.T) {
+		runSubtest(t, false)
+	})
+	t.Run("stable_stanza_feature_gate_enabled", func(t *testing.T) {
+		runSubtest(t, true)
+	})
+	t.Run("wildcard_dual_stack_subsumption", func(t *testing.T) {
+		tempDir := t.TempDir()
+		policiesDir := filepath.Join(tempDir, "policies")
+		if err := os.MkdirAll(policiesDir, 0755); err != nil {
+			t.Fatalf("failed to create policies directory: %v", err)
+		}
+
+		udpPort := allocateEphemeralPorts(t, 1)[0]
+
+		// Combining 0.0.0.0:P with [::1]:P on a dual-stack host must consolidate
+		// into a single [::]:P listener without triggering EADDRINUSE.
+		pV4Wild := fmt.Sprintf(`{"type": "udp_log_source", "id": "udp-v4-wild", "listen_address": "0.0.0.0:%d"}`, udpPort)
+		pV6Loop := fmt.Sprintf(`{"type": "udp_log_source", "id": "udp-v6-loop", "listen_address": "[::1]:%d"}`, udpPort)
+		if err := os.WriteFile(filepath.Join(policiesDir, "01-v4-wild.json"), []byte(pV4Wild), 0644); err != nil {
+			t.Fatalf("failed to write v4 wildcard policy: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(policiesDir, "02-v6-loop.json"), []byte(pV6Loop), 0644); err != nil {
+			t.Fatalf("failed to write v6 loopback policy: %v", err)
+		}
+
+		h := startTestHarness(t, otelcolBin, tempDir, policiesDir)
+
+		senderConn, err := net.DialUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0}, &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: udpPort})
+		if err != nil {
+			t.Fatalf("failed to dial UDP4 listener: %v", err)
+		}
+		defer senderConn.Close()
+
+		const wantBody = "wildcard dual-stack datagram"
+		time.Sleep(300 * time.Millisecond)
+		if _, err := senderConn.Write([]byte(wantBody + "\n")); err != nil {
+			t.Fatalf("failed to write UDP4 datagram: %v", err)
+		}
+
+		deadline := time.Now().Add(10 * time.Second)
+		found := false
+		for time.Now().Before(deadline) && !found {
+			for _, ld := range h.selfMockSrv.CollectedLogs() {
+				for i := 0; i < ld.ResourceLogs().Len(); i++ {
+					rl := ld.ResourceLogs().At(i)
+					for j := 0; j < rl.ScopeLogs().Len(); j++ {
+						sl := rl.ScopeLogs().At(j)
+						for k := 0; k < sl.LogRecords().Len(); k++ {
+							lr := sl.LogRecords().At(k)
+							if lr.Body().Str() == wantBody {
+								if portVal, ok := lr.Attributes().Get("network.local.port"); ok && portVal.Type() == pcommon.ValueTypeInt && portVal.Int() == int64(udpPort) {
+									found = true
+								}
+							}
+						}
+					}
+				}
+			}
+			if !found {
+				_, _ = senderConn.Write([]byte(wantBody + "\n"))
+				time.Sleep(200 * time.Millisecond)
+			}
+		}
+
+		h.col.shutdown(t)
+
+		if !found {
+			t.Fatalf("expected dual-stack wildcard log %q not received.\ncollector logs:\n%s", wantBody, h.col.logs())
+		}
+	})
 }
 
 // TestPolicy_SecOpsPayloadCategorization_EnvResourceDetection verifies that setting
@@ -3539,5 +4818,80 @@ service:
 	}
 	if got := workloadTraceAttrs["routing.target"]; got != "secops" {
 		t.Errorf("expected workload trace routing.target='secops', got %q", got)
+	}
+}
+
+// TestSelfMetricsAllowlist verifies end-to-end that filter/default_self_metrics
+// keeps only metrics in the curated self-observability allowlist and drops
+// non-spec internal collector metrics (such as otelcol_processor_* and
+// otelcol_process_runtime_*) before they reach the default GCP exporter.
+func TestSelfMetricsAllowlist(t *testing.T) {
+	otelcolBin := resolveOtelcolBinary(t)
+	tempDir := t.TempDir()
+	policiesDir := filepath.Join(tempDir, "policies")
+	if err := os.MkdirAll(policiesDir, 0755); err != nil {
+		t.Fatalf("failed to create policies directory: %v", err)
+	}
+
+	h := startTestHarness(t, otelcolBin, tempDir, policiesDir)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Send a workload metric so the collector exercises receiver, processor,
+	// and exporter internal telemetry instruments.
+	md := pmetric.NewMetrics()
+	m := md.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+	m.SetName("workload.allowlist.probe")
+	dp := m.SetEmptyGauge().DataPoints().AppendEmpty()
+	dp.SetIntValue(1)
+	dp.SetTimestamp(pcommon.NewTimestampFromTime(time.Now()))
+	if _, err := pmetricotlp.NewGRPCClient(h.conn).Export(ctx, pmetricotlp.NewExportRequestFromMetrics(md)); err != nil {
+		h.col.shutdown(t)
+		t.Fatalf("failed to export workload metrics: %v\nstderr:\n%s", err, h.col.logs())
+	}
+
+	wantRequired := []string{
+		googlecontrolplaneextension.MetricPolicySetActive,
+		"otelcol_process_uptime",
+		"otelcol_process_memory_rss",
+		"otelcol_process_cpu_seconds",
+		"otelcol_receiver_accepted_metric_points",
+		"otelcol_exporter_sent_metric_points",
+	}
+
+	var gotNames map[string]int
+	ready := waitCondition(10*time.Second, 50*time.Millisecond, func() bool {
+		gotNames = collectMetricNames(h.selfMockSrv.CollectedMetrics())
+		for _, req := range wantRequired {
+			if gotNames[req] == 0 {
+				return false
+			}
+		}
+		return true
+	})
+
+	h.col.shutdown(t)
+
+	gotNames = collectMetricNames(h.selfMockSrv.CollectedMetrics())
+	if !ready {
+		t.Fatalf("timed out waiting for required self-metrics\nwant all of: %v\ngot: %v\nlogs:\n%s",
+			wantRequired, gotNames, h.col.logs())
+	}
+
+	allowed := map[string]bool{}
+	for _, name := range selfmetrics.AllowedSelfMetricNames() {
+		allowed[name] = true
+	}
+
+	var unexpected []string
+	for name := range gotNames {
+		if !allowed[name] {
+			unexpected = append(unexpected, name)
+		}
+	}
+	sort.Strings(unexpected)
+	if len(unexpected) > 0 {
+		t.Errorf("non-allowlisted self-metrics reached exporter: %v (all exported: %v)", unexpected, gotNames)
 	}
 }

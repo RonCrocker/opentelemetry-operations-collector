@@ -24,6 +24,7 @@ import (
 
 	policyv1 "github.com/GoogleCloudPlatform/opentelemetry-operations-collector/gen/go/policy/v1"
 	"github.com/GoogleCloudPlatform/opentelemetry-operations-collector/pkg/googlepolicy"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/stanza/operator"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/confmap"
 	"google.golang.org/protobuf/proto"
@@ -33,11 +34,28 @@ import (
 const (
 	PolicyType = "journald_source"
 
+	// DefaultPriority collects all syslog priorities 0 (emerg) through 7 (debug)
+	// so LogFilterPolicy controls debug filtering rather than dropping LOG_DEBUG
+	// in journalctl before the pipeline runs.
+	DefaultPriority = "debug"
+
+	// DefaultConvertToSemanticConventions pins the structured systemd.journal-fields(7)
+	// map body contract so upstream journaldreceiver default changes cannot silently
+	// switch LogRecord.body to a scalar string and break inline operators or parsers.
+	DefaultConvertToSemanticConventions = false
+
 	// collectorLogFilterExpr drops the collector's own log records across both Linux VM systemd
 	// services and containerized environments (Kubernetes DaemonSet / Docker) to prevent self-logging loops.
 	collectorLogFilterExpr = `(body._COMM != nil && body._COMM == "otelcol-google") || ` +
 		`(body._SYSTEMD_UNIT != nil && body._SYSTEMD_UNIT == "otelcol-google.service") || ` +
 		`(body.SYSLOG_IDENTIFIER != nil && body.SYSLOG_IDENTIFIER == "otelcol-google")`
+
+	// priorityParserIfExpr guards severity_parser so only canonical syslog priority
+	// strings "0"-"7" are parsed. Checking type(body.PRIORITY) == "string" first
+	// avoids expr-lang/expr's inArray map[string]struct{} optimization panicking on
+	// non-string values (such as repeated PRIORITY arrays), and restricting to "0"-"7"
+	// prevents unmapped strings from leaking into LogRecord.severity_text.
+	priorityParserIfExpr = `type(body.PRIORITY) == "string" && body.PRIORITY in ["0", "1", "2", "3", "4", "5", "6", "7"]`
 )
 
 var receiverID = component.MustNewIDWithName("journald", "googlecontrolplane")
@@ -62,6 +80,7 @@ func init() {
 	if err := googlepolicy.RegisterPolicyDriver(PolicyType, driver); err != nil {
 		panic(err)
 	}
+	operator.Register(decodeBytesOperatorType, func() operator.Builder { return newDecodeBytesConfig() })
 }
 
 // Policy represents a compiled, validated JournaldSourcePolicy ready for evaluation into Collector configuration.
@@ -148,11 +167,14 @@ func (p *Policy) Consolidate(policies []googlepolicy.SourcePolicy) (googlepolicy
 }
 
 // Evaluate produces the confmap for the journald receiver.
-// It configures an inline Stanza filter operator to automatically drop the collector's
-// own log lines across both Linux VM systemd services and containerized environments,
-// preventing self-logging amplification loops, parses systemd/syslog priority (body.PRIORITY)
-// into OpenTelemetry severity levels, and persists the journal read cursor via the shared
-// file storage extension across collector restarts.
+// It configures inline Stanza operators to automatically drop the collector's own
+// log lines across both Linux VM systemd services and containerized environments to
+// prevent self-logging amplification loops, decode journalctl JSON byte-array field
+// values into valid UTF-8 strings (replacing ill-formed UTF-8 sequences with U+FFFD
+// while preserving repeated-field arrays, with convert_message_bytes pinned false),
+// parse systemd/syslog priority (body.PRIORITY) into OpenTelemetry severity levels,
+// and persist the journal read cursor via the shared file storage extension across
+// collector restarts.
 func (p *Policy) Evaluate(_ context.Context) (*confmap.Conf, error) {
 	if err := p.Validate(); err != nil {
 		return nil, fmt.Errorf("policy %q failed validation: %w", p.PolicyName(), err)
@@ -161,7 +183,10 @@ func (p *Policy) Evaluate(_ context.Context) (*confmap.Conf, error) {
 	cfg := map[string]any{
 		"receivers": map[string]any{
 			receiverID.String(): map[string]any{
-				"storage": googlepolicy.StorageExtensionID.String(),
+				"convert_message_bytes":           false,
+				"convert_to_semantic_conventions": DefaultConvertToSemanticConventions,
+				"priority":                        DefaultPriority,
+				"storage":                         googlepolicy.StorageExtensionID.String(),
 				"operators": []any{
 					map[string]any{
 						"type": "filter",
@@ -169,10 +194,15 @@ func (p *Policy) Evaluate(_ context.Context) (*confmap.Conf, error) {
 						"expr": collectorLogFilterExpr,
 					},
 					map[string]any{
+						"type": decodeBytesOperatorType,
+						"id":   decodeBytesOperatorID,
+					},
+					map[string]any{
 						"type":           "severity_parser",
 						"id":             "parse_journald_priority",
-						"if":             "body.PRIORITY != nil",
+						"if":             priorityParserIfExpr,
 						"parse_from":     "body.PRIORITY",
+						"preset":         "none",
 						"overwrite_text": true,
 						"mapping": map[string]any{
 							"fatal":  "0",
